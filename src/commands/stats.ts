@@ -1,0 +1,317 @@
+import {
+  ActionRowBuilder,
+  ChatInputCommandInteraction,
+  EmbedBuilder,
+  StringSelectMenuBuilder,
+  StringSelectMenuInteraction,
+  MessageFlags,
+} from 'discord.js';
+import { UI_CONFIG } from '../config/ui';
+import { prisma } from '../db/client';
+
+// ─── Описания игр: правила, шансы, множители ───
+
+interface GameInfo {
+  key: string;
+  label: string;
+  emoji: string;
+  color: number;
+  rules: string;
+  payouts: string;
+}
+
+const GAMES: GameInfo[] = [
+  {
+    key: 'dice',
+    label: 'Кости (Cee-lo)',
+    emoji: '🎲',
+    color: UI_CONFIG.COLORS.DICE,
+    rules:
+      'Бросьте 3 кубика (3d6). Результат определяется комбинацией.\n' +
+      'Если нет комбинации - переброс (до 2 раз).\n' +
+      'При наличии пары - ваш «очко» сравнивается с броском бота.',
+    payouts:
+      '`4-5-6` - мгновенный выигрыш **x2**\n' +
+      '`Три одинаковых` - мгновенный выигрыш **x3**\n' +
+      '`Пара + 6` - выигрыш **x1.5**\n' +
+      '`1-2-3` - мгновенный проигрыш\n' +
+      '`Пара + очко` - сравнение с ботом, победа **x2**\n' +
+      '`Без комбинации` - переброс (до 2 раз, затем возврат)',
+  },
+  {
+    key: 'blind',
+    label: 'Слепая ставка',
+    emoji: '🃏',
+    color: UI_CONFIG.COLORS.BLIND,
+    rules:
+      'Упрощённый покер на блефе.\n' +
+      'Каждый игрок получает 1 скрытую карту (2–A).\n' +
+      'Круг ставок: Чек / Колл / Рейз / Пас.\n' +
+      'Если кто-то рейзит - остальные должны уравнять, поднять или спасовать.\n' +
+      'После круга - вскрытие. У кого карта старше, тот забирает банк.',
+    payouts:
+      '**Победитель** забирает весь банк (ставки всех игроков)\n' +
+      'Выплата = банк × RTP × VIP-множитель\n' +
+      'Минимум 2 игрока для начала',
+  },
+  {
+    key: 'duel',
+    label: 'Дуэль',
+    emoji: '⚔️',
+    color: UI_CONFIG.COLORS.DUEL,
+    rules:
+      'Карточный поединок 1 на 1.\n' +
+      'У каждого - колода из 10 карт (1–10).\n' +
+      '3 раунда: оба тянут по 1 карте, у кого больше - получает очко.\n' +
+      'Карта сбрасывается после использования.\n' +
+      'Проигравший платит ставку победителю.',
+    payouts:
+      '**Победитель** забирает банк (ставка × 2) с учётом RTP\n' +
+      '**Ничья** - ставки возвращаются обоим\n' +
+      'Ставка списывается с обоих игроков до начала',
+  },
+  {
+    key: 'tug',
+    label: 'Перетягивание каната',
+    emoji: '🪢',
+    color: UI_CONFIG.COLORS.TUG,
+    rules:
+      'Бот имеет 100 HP. Вы бросаете 2d6 и наносите урон.\n' +
+      'После каждого броска - «Кинуть ещё» или «Стоп» (забрать).\n' +
+      'Если убьёте бота (0 HP) - бонус x3!\n' +
+      'Если остановились, набрав ≥50% урона - частичный выигрыш.\n' +
+      'Если остановились слишком рано (<50% урона) - ставка потеряна.',
+    payouts:
+      '**Множители урона (от суммы 2d6):**\n' +
+      '`Сумма 7` - урон × **1**\n' +
+      '`Сумма 2–6` - урон × **0.5**\n' +
+      '`Сумма 8–12` - урон × **1.5**\n' +
+      '`Дубль` - крит × **2**\n\n' +
+      '**Выплаты:**\n' +
+      '`Бот убит (0 HP)` - ставка × **3**\n' +
+      '`Стоп при ≥50% урона` - ставка × **(1 + % урона)**\n' +
+      '`Стоп при <50% урона` - **проигрыш**',
+  },
+  {
+    key: 'intervention',
+    label: 'Интервенция 21.5',
+    emoji: '🃏',
+    color: UI_CONFIG.COLORS.INTERVENTION,
+    rules:
+      'Цель - набрать ровно 21.5 (или как можно ближе к 21).\n' +
+      'Колода: 6, 7, 8, 9, J, Q, K, A.\n' +
+      'Карты 6–9 = номинал. J, Q, K = **+0.5**.\n' +
+      'Туз = **1** или **11** (выбираете сами).\n' +
+      'Кнопки «Ещё» (взять карту) или «Хватит» (остановиться).',
+    payouts:
+      '`Ровно 21.5` - выигрыш × **5**\n' +
+      '`Ровно 21` - выигрыш × **2**\n' +
+      '`17–20.5` - выигрыш × **1.5**\n' +
+      '`Меньше 17` - **проигрыш**\n' +
+      '`Больше 21.5` - **перебор, проигрыш**',
+  },
+];
+
+// ─── /stats - начальный экран с select menu ───
+
+export async function handleStats(interaction: ChatInputCommandInteraction) {
+  if (!interaction.guild) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Только на сервере.`, flags: MessageFlags.Ephemeral });
+  }
+
+  const embed = buildOverviewEmbed(interaction.guild.id, interaction.user.id);
+  const row = buildGameSelect();
+
+  return interaction.reply({
+    embeds: [await embed],
+    components: [row],
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
+// ─── Обработка select menu ───
+
+export async function handleStatsSelect(interaction: StringSelectMenuInteraction) {
+  if (!interaction.guild) return;
+
+  const gameKey = interaction.values[0];
+
+  if (gameKey === 'overview') {
+    const embed = await buildOverviewEmbed(interaction.guild.id, interaction.user.id);
+    const row = buildGameSelect('overview');
+    return interaction.update({ embeds: [embed], components: [row] });
+  }
+
+  const game = GAMES.find(g => g.key === gameKey);
+  if (!game) {
+    return interaction.update({ content: `${UI_CONFIG.EMOJI.ERROR} Игра не найдена.`, embeds: [], components: [] });
+  }
+
+  const serverId = interaction.guild.id;
+  const userId = interaction.user.id;
+
+  const [userStats, serverStats] = await Promise.all([
+    getGameStats(serverId, userId, gameKey),
+    getGameStats(serverId, null, gameKey),
+  ]);
+
+  const embed = new EmbedBuilder()
+    .setTitle(`${game.emoji} ${game.label}`)
+    .setColor(game.color)
+    .addFields(
+      {
+        name: `${UI_CONFIG.EMOJI.RULES} Правила`,
+        value: game.rules,
+        inline: false,
+      },
+      {
+        name: `${UI_CONFIG.EMOJI.MONEY_BAG} Выплаты и множители`,
+        value: game.payouts,
+        inline: false,
+      },
+      {
+        name: `${UI_CONFIG.EMOJI.CHART} Ваша статистика`,
+        value: formatPlayerStats(userStats),
+        inline: true,
+      },
+      {
+        name: `${UI_CONFIG.EMOJI.STATS} Статистика сервера`,
+        value: formatPlayerStats(serverStats),
+        inline: true,
+      },
+    )
+    .setFooter({ text: 'Выберите другую игру в меню ниже' });
+
+  const row = buildGameSelect(gameKey);
+  return interaction.update({ embeds: [embed], components: [row] });
+}
+
+// ─── Общий обзор ───
+
+async function buildOverviewEmbed(serverId: string, userId: string): Promise<EmbedBuilder> {
+  const allStats = await Promise.all(
+    GAMES.map(async (game) => {
+      const user = await getGameStats(serverId, userId, game.key);
+      return { game, user };
+    }),
+  );
+
+  const lines = allStats.map(({ game, user }) => {
+    const winRate = user.total > 0 ? Math.round((user.wins / user.total) * 100) : 0;
+    const profit = user.totalWon - user.totalBet;
+    const profitSign = profit >= 0 ? '+' : '';
+    return `${game.emoji} **${game.label}**\n` +
+      `   Игр: **${user.total}** | Побед: **${user.wins}** (${winRate}%) | Профит: **${profitSign}${profit}** ${UI_CONFIG.EMOJI.COIN}`;
+  });
+
+  return new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.STATS} Статистика и правила игр`)
+    .setDescription(
+      'Выберите игру в меню ниже, чтобы увидеть подробные правила, множители и статистику.\n\n' +
+        `**${UI_CONFIG.EMOJI.CHART} Ваш обзор по всем играм:**\n\n` +
+        lines.join('\n\n'),
+    )
+    .setColor(UI_CONFIG.COLORS.PRIMARY)
+    .setFooter({ text: 'Выберите игру в меню ниже' });
+}
+
+// ─── Select menu ───
+
+function buildGameSelect(currentValue?: string) {
+  const options = [
+    {
+      label: 'Общий обзор',
+      value: 'overview',
+      emoji: UI_CONFIG.EMOJI.STATS,
+      description: 'Сводная статистика по всем играм',
+      default: currentValue === 'overview' || !currentValue,
+    },
+    ...GAMES.map(g => ({
+      label: g.label,
+      value: g.key,
+      emoji: g.emoji,
+      description: `Правила и статистика: ${g.label}`,
+      default: currentValue === g.key,
+    })),
+  ];
+
+  const select = new StringSelectMenuBuilder()
+    .setCustomId('stats:gameSelect')
+    .setPlaceholder('Выберите игру...')
+    .addOptions(options);
+
+  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
+}
+
+// ─── Запрос статистики из БД ───
+
+interface GameStatsResult {
+  total: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  totalBet: number;
+  totalWon: number;
+  biggestWin: number;
+  biggestBet: number;
+}
+
+async function getGameStats(
+  serverId: string,
+  userId: string | null,
+  gameType: string,
+): Promise<GameStatsResult> {
+  const where: any = { serverId, gameType };
+  if (userId) where.userId = userId;
+
+  const [aggregates, winAgg, records] = await Promise.all([
+    prisma.betLog.aggregate({
+      where,
+      _count: true,
+      _sum: { betAmount: true, payoutAmount: true },
+      _max: { payoutAmount: true, betAmount: true },
+    }),
+    prisma.betLog.count({ where: { ...where, outcome: 'win' } }),
+    prisma.betLog.count({ where: { ...where, outcome: 'lose' } }),
+  ]);
+
+  const drawCount = (aggregates._count ?? 0) - winAgg - records;
+
+  return {
+    total: aggregates._count ?? 0,
+    wins: winAgg,
+    losses: records,
+    draws: Math.max(0, drawCount),
+    totalBet: aggregates._sum?.betAmount ?? 0,
+    totalWon: aggregates._sum?.payoutAmount ?? 0,
+    biggestWin: aggregates._max?.payoutAmount ?? 0,
+    biggestBet: aggregates._max?.betAmount ?? 0,
+  };
+}
+
+// ─── Форматирование ───
+
+function formatPlayerStats(stats: GameStatsResult): string {
+  if (stats.total === 0) {
+    return '_Нет данных_';
+  }
+
+  const winRate = Math.round((stats.wins / stats.total) * 100);
+  const profit = stats.totalWon - stats.totalBet;
+  const profitSign = profit >= 0 ? '+' : '';
+  const profitEmoji = profit >= 0 ? UI_CONFIG.EMOJI.CHART : UI_CONFIG.EMOJI.LOSS;
+
+  return [
+    `Всего игр: **${stats.total}**`,
+    `${UI_CONFIG.EMOJI.WIN} Побед: **${stats.wins}** (${winRate}%)`,
+    `${UI_CONFIG.EMOJI.LOSS} Поражений: **${stats.losses}**`,
+    stats.draws > 0 ? `Ничьих: **${stats.draws}**` : null,
+    ``,
+    `Поставлено: **${stats.totalBet}** ${UI_CONFIG.EMOJI.COIN}`,
+    `Выиграно: **${stats.totalWon}** ${UI_CONFIG.EMOJI.COIN}`,
+    `${profitEmoji} Профит: **${profitSign}${profit}** ${UI_CONFIG.EMOJI.COIN}`,
+    ``,
+    `${UI_CONFIG.EMOJI.FIRE} Макс. выигрыш: **${stats.biggestWin}**`,
+    `${UI_CONFIG.EMOJI.TARGET} Макс. ставка: **${stats.biggestBet}**`,
+  ].filter(Boolean).join('\n');
+}
