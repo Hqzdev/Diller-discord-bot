@@ -1,5 +1,8 @@
+import path from 'node:path';
 import { REST, Routes } from 'discord.js';
-import 'dotenv/config';
+import { config } from 'dotenv';
+config();
+config({ path: path.resolve(process.cwd(), 'src/.env') });
 import { getSlashCommandData } from '../commands/definitions';
 
 const BOT_TOKEN = process.env.BOT_TOKEN;

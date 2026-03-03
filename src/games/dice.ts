@@ -4,19 +4,57 @@ import {
   ButtonStyle,
   ButtonInteraction,
   EmbedBuilder,
-  ModalBuilder,
   ModalSubmitInteraction,
-  TextInputBuilder,
-  TextInputStyle,
   MessageFlags,
 } from 'discord.js';
 import crypto from 'node:crypto';
 import { UI_CONFIG } from '../config/ui';
-import { ensureServerConfig } from '../config/serverConfigService';
-import { getOrCreateProfile, adjustBalance, calculatePayout, getVipMultiplier } from '../services/economy';
+import { ensureServerConfig, getServerConfig } from '../config/serverConfigService';
+import { getOrCreateProfile, adjustBalance, calculatePayout, getVipMultiplier, creditAdminCommissionFromPayout } from '../services/economy';
 import { logBet } from '../services/logs';
 import { checkBetPerMinuteLimit, checkWinPerHourLimit } from '../services/limits';
 import { setSession, getSession, deleteSession } from '../services/sessions';
+
+const DICE_SYMBOLS = ['', '⚀', '⚁', '⚂', '⚃', '⚄', '⚅'] as const;
+
+export function diceStr(n: number): string {
+  return n >= 1 && n <= 6 ? DICE_SYMBOLS[n] : String(n);
+}
+
+export type CeeloResult =
+  | { type: 'instant_win'; multiplier: number; label: string }
+  | { type: 'instant_123'; multiplier: number; label: string }
+  | { type: 'instant_loss'; label: string }
+  | { type: 'point'; point: number }
+  | { type: 'reroll' };
+
+/** Комбо = автоматический выигрыш (456, 123, трипс, пара+6) */
+export function isCeeloCombo(r: CeeloResult): boolean {
+  return r.type === 'instant_win' || r.type === 'instant_123';
+}
+
+export function evaluateCeelo(d1: number, d2: number, d3: number): CeeloResult {
+  const sorted = [d1, d2, d3].sort((a, b) => a - b);
+
+  if (sorted[0] === 4 && sorted[1] === 5 && sorted[2] === 6) {
+    return { type: 'instant_win', multiplier: 2, label: `${diceStr(4)}${diceStr(5)}${diceStr(6)}` };
+  }
+  if (sorted[0] === 1 && sorted[1] === 2 && sorted[2] === 3) {
+    return { type: 'instant_123', multiplier: 1.5, label: `${diceStr(1)}${diceStr(2)}${diceStr(3)}` };
+  }
+  if (d1 === d2 && d2 === d3) {
+    return { type: 'instant_win', multiplier: 3, label: `Трипс ${diceStr(d1)}${diceStr(d2)}${diceStr(d3)}` };
+  }
+  if (
+    (d1 === d2 && d3 === 6) || (d1 === d3 && d2 === 6) || (d2 === d3 && d1 === 6)
+  ) {
+    return { type: 'instant_win', multiplier: 1.5, label: `Пара + ${diceStr(6)}` };
+  }
+  if (d1 === d2) return { type: 'point', point: d3 };
+  if (d1 === d3) return { type: 'point', point: d2 };
+  if (d2 === d3) return { type: 'point', point: d1 };
+  return { type: 'reroll' };
+}
 
 interface DiceSession {
   betAmount: number;
@@ -25,91 +63,7 @@ interface DiceSession {
   memberRoleIds: string[];
 }
 
-type CeeloResult =
-  | { type: 'instant_win'; multiplier: number; label: string }
-  | { type: 'instant_loss'; label: string }
-  | { type: 'point'; point: number }
-  | { type: 'reroll' };
-
-function evaluateCeelo(d1: number, d2: number, d3: number): CeeloResult {
-  const sorted = [d1, d2, d3].sort((a, b) => a - b);
-
-  // 4-5-6 → мгновенный выигрыш x2
-  if (sorted[0] === 4 && sorted[1] === 5 && sorted[2] === 6) {
-    return { type: 'instant_win', multiplier: 2, label: '4‑5‑6' };
-  }
-
-  // 1-2-3 → мгновенный проигрыш
-  if (sorted[0] === 1 && sorted[1] === 2 && sorted[2] === 3) {
-    return { type: 'instant_loss', label: '1‑2‑3' };
-  }
-
-  // Трипсы (три одинаковых) → x3
-  if (d1 === d2 && d2 === d3) {
-    return { type: 'instant_win', multiplier: 3, label: `Трипс ${d1}‑${d2}‑${d3}` };
-  }
-
-  // Пара + шестёрка → x1.5
-  if (
-    (d1 === d2 && d3 === 6) ||
-    (d1 === d3 && d2 === 6) ||
-    (d2 === d3 && d1 === 6)
-  ) {
-    // Убедиться, что именно одна шестёрка "висит" (не трипс 6-6-6, уже обработан)
-    return { type: 'instant_win', multiplier: 1.5, label: 'Пара + 6' };
-  }
-
-  // Пара + очко: пара совпадает, одиночный кубик = «очко»
-  if (d1 === d2) return { type: 'point', point: d3 };
-  if (d1 === d3) return { type: 'point', point: d2 };
-  if (d2 === d3) return { type: 'point', point: d1 };
-
-  // Ничья / переброс
-  return { type: 'reroll' };
-}
-
-export function buildDiceStartEmbed() {
-  const embed = new EmbedBuilder()
-    .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости (Cee‑lo)`)
-    .setDescription(
-      'Бросьте 3 кубика и выиграйте!\n\n' +
-        '**Комбинации:**\n' +
-        '`4‑5‑6` - выигрыш x2\n' +
-        '`Три одинаковых` - выигрыш x3\n' +
-        '`Пара + 6` - выигрыш x1.5\n' +
-        '`1‑2‑3` - проигрыш\n' +
-        '`Любая другая` - переброс (до 2‑х раз)\n\n' +
-        'Нажмите кнопку, чтобы сделать ставку.',
-    )
-    .setColor(UI_CONFIG.COLORS.DICE);
-
-  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId('dice:bet')
-      .setLabel('Сделать ставку')
-      .setStyle(ButtonStyle.Success),
-  );
-
-  return { embeds: [embed], components: [row] };
-}
-
-export function showDiceBetModal(interaction: ButtonInteraction) {
-  const modal = new ModalBuilder()
-    .setCustomId('dice:betModal')
-    .setTitle('Кости - ставка');
-
-  const input = new TextInputBuilder()
-    .setCustomId('bet_amount')
-    .setLabel('Сумма ставки')
-    .setStyle(TextInputStyle.Short)
-    .setRequired(true);
-
-  modal.addComponents(
-    new ActionRowBuilder<TextInputBuilder>().addComponents(input),
-  );
-
-  return interaction.showModal(modal);
-}
+export { buildDiceStartEmbed, showDiceBetModal } from './diceEmbed';
 
 export async function handleDiceBetModal(interaction: ModalSubmitInteraction) {
   if (!interaction.guild) {
@@ -143,8 +97,8 @@ export async function handleDiceBetModal(interaction: ModalSubmitInteraction) {
   await adjustBalance({ serverId, userId, delta: -betAmount, reason: 'dice_bet' });
 
   const seed = crypto.randomUUID();
-  const member = interaction.member as any;
-  const memberRoleIds: string[] = member?.roles?.cache?.map((r: any) => r.id) ?? [];
+  const member = interaction.member as { roles?: { cache?: { map: (fn: (r: { id: string }) => string) => string[] } } };
+  const memberRoleIds: string[] = member?.roles?.cache?.map((r: { id: string }) => r.id) ?? [];
   const sessionKey = `dice:${serverId}:${userId}`;
   await setSession<DiceSession>(sessionKey, { betAmount, rerollsLeft: 2, seed, memberRoleIds });
 
@@ -168,25 +122,24 @@ async function rollDice(
   const result = evaluateCeelo(d1, d2, d3);
 
   const lines: string[] = [];
-  lines.push(`${UI_CONFIG.EMOJI.DICE} Бросок: **${d1}** - **${d2}** - **${d3}**`);
+  lines.push(`${UI_CONFIG.EMOJI.DICE} Бросок:\n**\`${diceStr(d1)}\` \`${diceStr(d2)}\` \`${diceStr(d3)}\`**`);
 
-  if (result.type === 'instant_win') {
+  if (result.type === 'instant_win' || result.type === 'instant_123') {
     const vipMul = await getVipMultiplier(serverId, session.memberRoleIds);
+    const config = await getServerConfig(serverId);
     const rawPayout = Math.floor(session.betAmount * result.multiplier);
-    const payout = calculatePayout(rawPayout, vipMul);
+    const payout = calculatePayout(rawPayout, vipMul, config?.casinoCommission);
+    await creditAdminCommissionFromPayout(serverId, rawPayout, config?.casinoCommission);
 
     let actualPayout = payout;
     const winLimit = await checkWinPerHourLimit(serverId, userId, payout);
-    if (!winLimit.ok) {
-      actualPayout = 0;
-    }
+    if (!winLimit.ok) actualPayout = 0;
 
     if (actualPayout > 0) {
       await adjustBalance({ serverId, userId, delta: actualPayout, reason: 'dice_payout' });
     }
 
     const profile = await getOrCreateProfile(serverId, userId);
-
     await logBet({ serverId, userId, gameType: 'dice', betAmount: session.betAmount, payoutAmount: actualPayout, outcome: 'win', seed: session.seed });
     await deleteSession(sessionKey);
 
@@ -195,12 +148,12 @@ async function rollDice(
     lines.push(`Баланс: **${profile.balance}**`);
 
     const embed = new EmbedBuilder()
-      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости - Победа!`)
+      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости — Победа!`)
       .setDescription(lines.join('\n'))
       .setColor(UI_CONFIG.COLORS.WIN);
 
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId('dice:bet').setLabel('Играть снова').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('dice:bet').setLabel('Ещё разок').setStyle(ButtonStyle.Success),
     );
 
     return replyOrUpdate(interaction, { embeds: [embed], components: [row] });
@@ -209,28 +162,26 @@ async function rollDice(
   if (result.type === 'instant_loss') {
     await logBet({ serverId, userId, gameType: 'dice', betAmount: session.betAmount, payoutAmount: 0, outcome: 'lose', seed: session.seed });
     await deleteSession(sessionKey);
-
     const profile = await getOrCreateProfile(serverId, userId);
-
-    lines.push(`Комбинация: **${result.label}** - проигрыш!`);
-    lines.push(`${UI_CONFIG.EMOJI.LOSS} Вы потеряли **${session.betAmount}**`);
+    lines.push(`Комбинация: **${result.label}** — проигрыш!`);
+    lines.push(`${UI_CONFIG.EMOJI.LOSS} Фляга забрала **${session.betAmount}** септимов`);
     lines.push(`Баланс: **${profile.balance}**`);
 
     const embed = new EmbedBuilder()
-      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости - Проигрыш`)
+      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости — Проигрыш`)
       .setDescription(lines.join('\n'))
       .setColor(UI_CONFIG.COLORS.LOSS);
 
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId('dice:bet').setLabel('Играть снова').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('dice:bet').setLabel('Ещё разок').setStyle(ButtonStyle.Success),
     );
 
     return replyOrUpdate(interaction, { embeds: [embed], components: [row] });
   }
 
   if (result.type === 'point') {
-    lines.push(`Ваше очко: **${result.point}**`);
-    lines.push(`Противник (бот) бросает...`);
+    lines.push(`Ваше очко: **${diceStr(result.point)}** (${result.point})`);
+    lines.push(`Крысёныш бросает кости...`);
 
     let botPoint = 0;
     let botD1 = 0, botD2 = 0, botD3 = 0;
@@ -243,7 +194,7 @@ async function rollDice(
         botPoint = 99;
         break;
       }
-      if (botResult.type === 'instant_loss') {
+      if (botResult.type === 'instant_123' || botResult.type === 'instant_loss') {
         botPoint = -1;
         break;
       }
@@ -253,14 +204,18 @@ async function rollDice(
       }
     }
 
-    lines.push(`Бот бросил: **${botD1}** - **${botD2}** - **${botD3}** (очко: **${botPoint >= 0 ? botPoint : 'проигрыш'}**)`);
+    const botPointStr = botPoint >= 0 ? (botPoint === 99 ? 'комбо' : `${diceStr(botPoint)} (${botPoint})`) : 'проигрыш';
+    lines.push(`Бот бросил: **${diceStr(botD1)}** **${diceStr(botD2)}** **${diceStr(botD3)}** (очко: **${botPointStr}**)`);
 
     const playerWins = botPoint < 0 || (botPoint < 99 && result.point > botPoint);
     const isDraw = botPoint >= 0 && botPoint < 99 && result.point === botPoint;
 
+    const config = await getServerConfig(serverId);
     if (playerWins) {
       const vipMul2 = await getVipMultiplier(serverId, session.memberRoleIds);
-      const payout = calculatePayout(session.betAmount * 2, vipMul2);
+      const rawPayout2 = session.betAmount * 2;
+      const payout = calculatePayout(rawPayout2, vipMul2, config?.casinoCommission);
+      await creditAdminCommissionFromPayout(serverId, rawPayout2, config?.casinoCommission);
       let actualPayout = payout;
       const winLimit = await checkWinPerHourLimit(serverId, userId, payout);
       if (!winLimit.ok) actualPayout = 0;
@@ -285,35 +240,32 @@ async function rollDice(
     await deleteSession(sessionKey);
 
     const embed = new EmbedBuilder()
-      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости - Результат`)
+      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости — Результат`)
       .setDescription(lines.join('\n'))
       .setColor(UI_CONFIG.COLORS.DICE);
 
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId('dice:bet').setLabel('Играть снова').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('dice:bet').setLabel('Ещё разок').setStyle(ButtonStyle.Success),
     );
 
     return replyOrUpdate(interaction, { embeds: [embed], components: [row] });
   }
 
-  // reroll
   if (session.rerollsLeft <= 0) {
     await adjustBalance({ serverId, userId, delta: session.betAmount, reason: 'dice_reroll_refund' });
     await logBet({ serverId, userId, gameType: 'dice', betAmount: session.betAmount, payoutAmount: session.betAmount, outcome: 'draw', seed: session.seed });
     await deleteSession(sessionKey);
-
     const profile = await getOrCreateProfile(serverId, userId);
-
-    lines.push('Перебросы закончились - ничья. Ставка возвращена.');
+    lines.push('Перебросы закончились — ничья. Ставка возвращена.');
     lines.push(`Баланс: **${profile.balance}**`);
 
     const embed = new EmbedBuilder()
-      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости - Ничья`)
+      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости — Ничья`)
       .setDescription(lines.join('\n'))
       .setColor(UI_CONFIG.COLORS.DRAW);
 
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId('dice:bet').setLabel('Играть снова').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('dice:bet').setLabel('Ещё разок').setStyle(ButtonStyle.Success),
     );
 
     return replyOrUpdate(interaction, { embeds: [embed], components: [row] });
@@ -322,10 +274,10 @@ async function rollDice(
   session.rerollsLeft -= 1;
   await setSession(sessionKey, session);
 
-  lines.push(`Нет комбинации - переброс! Осталось перебросов: **${session.rerollsLeft}**`);
+  lines.push(`Нет комбинации — переброс! Осталось перебросов: **${session.rerollsLeft}**`);
 
   const embed = new EmbedBuilder()
-    .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости - Переброс`)
+    .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости — Переброс`)
     .setDescription(lines.join('\n'))
     .setColor(UI_CONFIG.COLORS.DICE);
 
@@ -341,8 +293,8 @@ export async function handleDiceReroll(interaction: ButtonInteraction) {
   return rollDice(interaction, interaction.guild.id, interaction.user.id);
 }
 
-function replyOrUpdate(interaction: any, data: any) {
-  if (interaction.isButton && interaction.isButton()) {
+function replyOrUpdate(interaction: ModalSubmitInteraction | ButtonInteraction, data: { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] }) {
+  if ('isButton' in interaction && interaction.isButton?.()) {
     return interaction.update(data);
   }
   return interaction.reply({ ...data, flags: MessageFlags.Ephemeral });

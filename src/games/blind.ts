@@ -12,24 +12,79 @@ import {
 } from 'discord.js';
 import crypto from 'node:crypto';
 import { UI_CONFIG } from '../config/ui';
-import { ensureServerConfig } from '../config/serverConfigService';
+import { ensureServerConfig, getServerConfig } from '../config/serverConfigService';
 import { getOrCreateProfile, adjustBalance, calculatePayout, getVipMultiplier } from '../services/economy';
 import { logBet } from '../services/logs';
 import { setSession, getSession, deleteSession } from '../services/sessions';
 
-// Карта: от 2 до 14 (2..10, J=11, Q=12, K=13, A=14)
+// Номинал: 2..14 (J=11, Q=12, K=13, A=14)
 const CARD_NAMES: Record<number, string> = {
   2: '2', 3: '3', 4: '4', 5: '5', 6: '6', 7: '7', 8: '8', 9: '9', 10: '10',
   11: 'J', 12: 'Q', 13: 'K', 14: 'A',
 };
 
-function drawCardValue(): number {
-  return crypto.randomInt(2, 15); // 2..14
+// Масти: черви, буби, пики, крести (Unicode: hearts, diamonds, spades, clubs)
+const SUIT_BASES: Record<number, number> = {
+  0: 0x1f0b0, // черви
+  1: 0x1f0c0, // буби
+  2: 0x1f0a0, // пики
+  3: 0x1f0d0, // крести
+};
+
+function cardToSymbol(suit: number, rank: number): string {
+  if (rank < 2 || rank > 14) return '🂠';
+  const base = SUIT_BASES[suit] ?? 0x1f0a0;
+  const index = rank === 14 ? 1 : rank;
+  return String.fromCodePoint(base + index);
+}
+
+function rankToName(rank: number): string {
+  return CARD_NAMES[rank] ?? String(rank);
+}
+
+// Символы мастей: черви ♥, буби ♦, пики ♠, крести ♣
+const SUIT_SYMBOLS = ['♥', '♦', '♠', '♣'];
+
+/** Карта в виде `[A]♦` — номинал в скобках и масть */
+function cardToShort(suit: number, rank: number): string {
+  const r = rankToName(rank);
+  const s = SUIT_SYMBOLS[suit] ?? '?';
+  return `\`[${r}]\`${s}`;
+}
+
+/** Колода 52 карты, тасованная (без повторений) */
+function createShuffledDeck(): Array<{ suit: number; rank: number }> {
+  const deck: Array<{ suit: number; rank: number }> = [];
+  for (let suit = 0; suit < 4; suit++) {
+    for (let rank = 2; rank <= 14; rank++) {
+      deck.push({ suit, rank });
+    }
+  }
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+}
+
+/** Сравнение карт: сначала номинал, при равенстве — масть (черви > буби > пики > крести) */
+function cardGreater(a: { suit: number; rank: number }, b: { suit: number; rank: number }): boolean {
+  if (a.rank !== b.rank) return a.rank > b.rank;
+  return a.suit < b.suit; // 0 (черви) старше 1,2,3
+}
+
+/** Нормализация карты из сессии (поддержка старого формата: card = число) */
+function normalizeCard(c: unknown): { suit: number; rank: number } | null {
+  if (c && typeof c === 'object' && 'suit' in c && 'rank' in c) {
+    return { suit: (c as { suit: number }).suit, rank: (c as { rank: number }).rank };
+  }
+  if (typeof c === 'number' && c >= 2 && c <= 14) return { suit: 0, rank: c };
+  return null;
 }
 
 interface BlindPlayer {
   id: string;
-  card: number;
+  card: { suit: number; rank: number };
   bet: number;
   folded: boolean;
 }
@@ -70,12 +125,13 @@ export function buildBlindStartEmbed() {
   const embed = new EmbedBuilder()
     .setTitle('🃏 Слепая ставка')
     .setDescription(
-      'Упрощённый покер на блефе.\n\n' +
-        'Каждый игрок получает 1 скрытую карту (2–A).\n' +
-        'Затем круг ставок: Чек / Колл / Рейз / Пас.\n' +
-        'Если кто-то повышает - остальные должны уравнять, повысить или спасовать.\n' +
-        'После круга - вскрытие. У кого карта старше, тот забирает банк.\n\n' +
-        'Нажмите **Войти**, затем организатор нажимает **Старт**.',
+      '*Игра на блефе. Упрощённый покер без обмена — в Норе карты не показывают до вскрытия.*\n\n' +
+        '**Как играть:**\n' +
+        'Бот раздаёт каждому по 1 карте из колоды 52 (черви ♥, буби ♦, пики ♠, крести ♣). Карты не повторяются.\n' +
+        'Игроки по очереди: **Проверить** / **Уравнять** / **Поставить ставку** / **Сбросить**.\n' +
+        'Кто повышает — остальные уравнивают, повышают или сбрасывают карту.\n' +
+        'После круга ставок — вскрытие. У кого номинал выше — забирает банк септимов.\n\n' +
+        '**Войти** в стол, затем организатор жмёт **Старт**.',
     )
     .setColor(UI_CONFIG.COLORS.BLIND);
 
@@ -175,17 +231,17 @@ async function handleBlindJoin(
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.INFO} Вы уже в лобби.`, flags: MessageFlags.Ephemeral });
   }
 
-  session.players.push({ id: userId, card: 0, bet: 0, folded: false });
+  session.players.push({ id: userId, card: { suit: 0, rank: 0 }, bet: 0, folded: false });
   await setSession(key, session);
 
   const names = session.players.map(p => `<@${p.id}>`).join(', ');
 
   const embed = new EmbedBuilder()
-    .setTitle('🃏 Слепая ставка - Лобби')
+    .setTitle('🃏 Слепая ставка — Лобби')
     .setDescription(
       `Игроки (${session.players.length}): ${names}\n` +
         `Организатор: <@${session.hostId}>\n\n` +
-        'Ждём ещё игроков или организатор нажимает **Старт**.',
+        'Ждём за столом. Организатор жмёт **Старт** — раздаём карты.',
     )
     .setColor(UI_CONFIG.COLORS.BLIND);
 
@@ -222,9 +278,11 @@ async function handleBlindStartGame(
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Нужно минимум 2 игрока.`, flags: MessageFlags.Ephemeral });
   }
 
-  // Раздача карт + анте
-  for (const player of session.players) {
-    player.card = drawCardValue();
+  // Колода 52 карты (уникальные), тасуем и раздаём по одной каждому
+  const deck = createShuffledDeck();
+  for (let i = 0; i < session.players.length; i++) {
+    const player = session.players[i];
+    player.card = deck[i];
     player.bet = session.minBet;
     player.folded = false;
 
@@ -270,7 +328,7 @@ function renderBettingPhase(interaction: any, session: BlindSession) {
   }).join('\n');
 
   const embed = new EmbedBuilder()
-    .setTitle('🃏 Слепая ставка - Торги')
+    .setTitle('🃏 Слепая ставка — Торги')
     .setDescription(
       `${names}\n\n` +
         `Банк: **${session.pot}**\n` +
@@ -286,21 +344,21 @@ function renderBettingPhase(interaction: any, session: BlindSession) {
     buttons.push(
       new ButtonBuilder()
         .setCustomId('blind:call')
-        .setLabel(`Колл (+${callAmount})`)
+        .setLabel(`Уравнять (+${callAmount})`)
         .setStyle(ButtonStyle.Primary),
     );
   } else {
     buttons.push(
       new ButtonBuilder()
         .setCustomId('blind:check')
-        .setLabel('Чек')
+        .setLabel('Проверить')
         .setStyle(ButtonStyle.Primary),
     );
   }
 
   buttons.push(
-    new ButtonBuilder().setCustomId('blind:raise').setLabel('Рейз').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId('blind:fold').setLabel('Пас').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId('blind:raise').setLabel('Поставить ставку').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('blind:fold').setLabel('Сбросить').setStyle(ButtonStyle.Danger),
   );
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
@@ -346,7 +404,7 @@ async function handleBlindAction(
   if (action === 'check') {
     if (currentPlayer.bet < session.currentBet) {
       return interaction.reply({
-        content: `${UI_CONFIG.EMOJI.ERROR} Нельзя чекнуть - ваша ставка ниже текущей (${currentPlayer.bet} < ${session.currentBet}). Используйте Колл.`,
+        content: `${UI_CONFIG.EMOJI.ERROR} Нельзя проверить — ваша ставка ниже текущей (${currentPlayer.bet} < ${session.currentBet}). Используйте Уравнять.`,
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -356,7 +414,7 @@ async function handleBlindAction(
     const diff = session.currentBet - currentPlayer.bet;
     if (diff <= 0) {
       return interaction.reply({
-        content: `${UI_CONFIG.EMOJI.ERROR} Ваша ставка уже соответствует. Используйте Чек.`,
+        content: `${UI_CONFIG.EMOJI.ERROR} Ваша ставка уже соответствует. Используйте Проверить.`,
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -384,7 +442,7 @@ async function handleBlindAction(
 function handleBlindRaiseModal(interaction: ButtonInteraction) {
   const modal = new ModalBuilder()
     .setCustomId('blind:raiseModal')
-    .setTitle('Рейз - сумма повышения');
+    .setTitle('Поставить ставку — сумма');
 
   const input = new TextInputBuilder()
     .setCustomId('raise_amount')
@@ -453,17 +511,20 @@ async function revealCards(interaction: any, session: BlindSession) {
 
   lines.push('**Вскрытие карт:**\n');
   for (const p of session.players) {
-    const cardName = CARD_NAMES[p.card] || String(p.card);
-    const status = p.folded ? '(пас)' : `карта: **${cardName}** (${p.card})`;
-    lines.push(`<@${p.id}> - ${status}`);
+    const c = normalizeCard(p.card);
+    const cardStr = c ? cardToShort(c.suit, c.rank) : '?';
+    const status = p.folded ? '(сброс)' : `карта: **${cardStr}**`;
+    lines.push(`<@${p.id}> — ${status}`);
   }
 
   let winnerId: string | null = null;
-  let highestCard = -1;
+  let bestCard: { suit: number; rank: number } | null = null;
 
   for (const p of activePlayers) {
-    if (p.card > highestCard) {
-      highestCard = p.card;
+    const c = normalizeCard(p.card);
+    if (!c) continue;
+    if (!bestCard || cardGreater(c, bestCard)) {
+      bestCard = c;
       winnerId = p.id;
     }
   }
@@ -474,7 +535,10 @@ async function revealCards(interaction: any, session: BlindSession) {
       const winnerMember = guild.members.cache.get(winnerId);
       const winnerRoleIds: string[] = winnerMember?.roles.cache.map((r: any) => r.id) ?? [];
       const vipMul = await getVipMultiplier(guild.id, winnerRoleIds);
-      const payout = calculatePayout(session.pot, vipMul);
+      const config = await getServerConfig(guild.id);
+      const payout = calculatePayout(session.pot, vipMul, config?.casinoCommission);
+      const { creditAdminCommissionFromPayout } = await import('../services/economy');
+      await creditAdminCommissionFromPayout(guild.id, session.pot, config?.casinoCommission);
       await adjustBalance({ serverId: guild.id, userId: winnerId, delta: payout, reason: 'blind_win' });
       await logBet({
         serverId: guild.id, userId: winnerId, gameType: 'blind',
@@ -493,12 +557,12 @@ async function revealCards(interaction: any, session: BlindSession) {
   if (found) await deleteSession(found.key);
 
   const embed = new EmbedBuilder()
-    .setTitle('🃏 Слепая ставка - Результат')
+    .setTitle('🃏 Слепая ставка — Результат')
     .setDescription(lines.join('\n'))
     .setColor(UI_CONFIG.COLORS.BLIND);
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId('blind:join').setLabel('Новая игра').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('blind:join').setLabel('Ещё разок').setStyle(ButtonStyle.Success),
   );
 
   return interaction.update({ embeds: [embed], components: [row] });

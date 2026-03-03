@@ -1,4 +1,9 @@
-import 'dotenv/config';
+import path from 'node:path';
+import { config } from 'dotenv';
+
+// Подгрузка .env из корня и из src/ (при запуске из корня проекта)
+config();
+config({ path: path.resolve(process.cwd(), 'src/.env') });
 
 function requireEnv(name: string): string {
   const value = process.env[name];

@@ -12,7 +12,7 @@ import {
 } from 'discord.js';
 import crypto from 'node:crypto';
 import { UI_CONFIG } from '../config/ui';
-import { ensureServerConfig } from '../config/serverConfigService';
+import { ensureServerConfig, getServerConfig } from '../config/serverConfigService';
 import { getOrCreateProfile, adjustBalance, calculatePayout, getVipMultiplier } from '../services/economy';
 import { logBet } from '../services/logs';
 import { setSession, getSession, deleteSession } from '../services/sessions';
@@ -52,13 +52,14 @@ function duelKey(serverId: string, attackerId: string, opponentId: string) {
 
 export function buildDuelChallengeEmbed(attackerId: string, opponentId: string) {
   const embed = new EmbedBuilder()
-    .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль`)
+    .setTitle(`${UI_CONFIG.EMOJI.DUEL} Гвинт: Дуэль`)
     .setDescription(
       `<@${attackerId}> вызывает на дуэль <@${opponentId}>!\n\n` +
-        'У каждого - колода из 10 карт (1–10).\n' +
-        'В каждом раунде оба тянут по 1 карте - у кого больше, тот берёт очко.\n' +
-        'Играем 3 раунда. Проигравший платит ставку.\n\n' +
-        `<@${opponentId}>, примите или отклоните вызов.`,
+        '*Упрощённая дуэль: вытяни карту сильнее. Никаких рядов — чистое сравнение.*\n\n' +
+        '**Как играть:**\n' +
+        'У каждого колода из 10 карт (1–10). Оба тянут по 1 карте — кто больше, забирает очко.\n' +
+        '3 раунда. Карта сбрасывается после хода. Проигравший платит ставку септимов.\n\n' +
+        `<@${opponentId}>, принять вызов или отказаться?`,
     )
     .setColor(UI_CONFIG.COLORS.DUEL);
 
@@ -93,7 +94,7 @@ export async function handleDuelButton(interaction: ButtonInteraction) {
 
     const embed = new EmbedBuilder()
       .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль отклонена`)
-      .setDescription(`<@${opponentId}> отклонил дуэль.`)
+      .setDescription(`<@${opponentId}> не вышел на опилки.`)
       .setColor(UI_CONFIG.COLORS.DUEL);
 
     return interaction.update({ embeds: [embed], components: [] });
@@ -129,7 +130,7 @@ export async function handleDuelButton(interaction: ButtonInteraction) {
     // Предлагаем атакующему сделать ставку
     const modal = new ModalBuilder()
       .setCustomId(`duel:betModal:${attackerId}:${opponentId}`)
-      .setTitle('Ставка на дуэль');
+      .setTitle('Дуэль — ставка септимов');
 
     const input = new TextInputBuilder()
       .setCustomId('bet_amount')
@@ -195,12 +196,12 @@ export async function handleDuelBetModal(interaction: ModalSubmitInteraction) {
   await setSession(key, session);
 
   const embed = new EmbedBuilder()
-    .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль - Раунд ${session.round}/${session.maxRounds}`)
+    .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль — Раунд ${session.round}/${session.maxRounds}`)
     .setDescription(
-      `Ставка: **${betAmount}** с каждого (банк: **${betAmount * 2}**)\n` +
+      `Ставка: **${betAmount}** септимов с каждого (банк: **${betAmount * 2}**)\n` +
         `<@${attackerId}> 🆚 <@${opponentId}>\n\n` +
         `Счёт: **${session.attackerScore}** : **${session.opponentScore}**\n\n` +
-        'Нажмите **Тянуть карту** для броска.',
+        '**Тянуть карту** — тянем и сравниваем.',
     )
     .setColor(UI_CONFIG.COLORS.DUEL);
 
@@ -276,9 +277,11 @@ async function handleDuelDraw(
     const rawPot = session.betAmount * 2;
     const winnerRoleIds = winnerId === attackerId ? session.attackerRoleIds : session.opponentRoleIds;
     const vipMul = winnerId ? await getVipMultiplier(serverId, winnerRoleIds) : 1;
-    const pot = winnerId ? calculatePayout(rawPot, vipMul) : rawPot;
-
+    const config = await getServerConfig(serverId);
+    const pot = winnerId ? calculatePayout(rawPot, vipMul, config?.casinoCommission) : rawPot;
     if (winnerId) {
+      const { creditAdminCommissionFromPayout } = await import('../services/economy');
+      await creditAdminCommissionFromPayout(serverId, rawPot, config?.casinoCommission);
       await adjustBalance({ serverId, userId: winnerId, delta: pot, reason: 'duel_win' });
       await logBet({
         serverId, userId: winnerId, gameType: 'duel',
@@ -298,7 +301,7 @@ async function handleDuelDraw(
     }
 
     const embed = new EmbedBuilder()
-      .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль - Результат`)
+      .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль — Результат`)
       .setDescription(lines.join('\n'))
       .setColor(UI_CONFIG.COLORS.DUEL);
 
@@ -308,8 +311,8 @@ async function handleDuelDraw(
   await setSession(key, session);
 
   const embed = new EmbedBuilder()
-    .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль - Раунд ${session.round}/${session.maxRounds}`)
-    .setDescription(lines.join('\n') + '\n\nНажмите **Тянуть карту** для следующего раунда.')
+    .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль — Раунд ${session.round}/${session.maxRounds}`)
+    .setDescription(lines.join('\n') + '\n\n**Тянуть карту** — следующий раунд.')
     .setColor(UI_CONFIG.COLORS.DUEL);
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(

@@ -132,6 +132,92 @@ export async function getTopRich(serverId: string, limit = 10) {
   return users;
 }
 
+/** PvP-игры, где победа = один побеждённый оппонент */
+const PVP_GAME_TYPES = ['duel', 'blind', 'intervention', 'dice_pvp'];
+
+/** Топ по количеству побеждённых оппонентов (победы в дуэлях, слепой, интервенции, кости PvP). */
+export async function getTopByDefeatedOpponents(serverId: string, limit = 10): Promise<{ userId: string; defeatedCount: number }[]> {
+  const rows = await prisma.betLog.groupBy({
+    by: ['userId'],
+    where: {
+      serverId,
+      gameType: { in: PVP_GAME_TYPES },
+      outcome: 'lose',
+    },
+    _count: { id: true },
+  });
+  rows.sort((a, b) => (b._count?.id ?? 0) - (a._count?.id ?? 0));
+  return rows.slice(0, limit).map((r) => ({
+    userId: r.userId,
+    defeatedCount: r._count?.id ?? 0,
+  }));
+}
+
+/** Количество побед в боях (PvP) для пользователя. */
+export async function getBattleWinsCount(serverId: string, userId: string): Promise<number> {
+  const count = await prisma.betLog.count({
+    where: {
+      serverId,
+      userId,
+      gameType: { in: PVP_GAME_TYPES },
+      outcome: 'lose',
+    },
+  });
+  return count;
+}
+
+/** Форматы арены для рейтинга (белый флаг, командный, похоронный) */
+export const ARENA_FIGHT_TYPES = ['white_flag', 'team_fight', 'funeral_fight'] as const;
+
+/** Топ по победам в боях арены (по формату). */
+export async function getTopByArenaFightWins(
+  serverId: string,
+  eventType: string,
+  limit = 5,
+): Promise<{ userId: string; winsCount: number }[]> {
+  const rows = await prisma.arenaFightWin.groupBy({
+    by: ['userId'],
+    where: { serverId, eventType },
+    _count: { id: true },
+  });
+  rows.sort((a, b) => (b._count?.id ?? 0) - (a._count?.id ?? 0));
+  return rows.slice(0, limit).map((r) => ({
+    userId: r.userId,
+    winsCount: r._count?.id ?? 0,
+  }));
+}
+
+/** Статистика игр пользователя из BetLog: количество игр, побед, поражений, винрейт. */
+export async function getUserGameStats(serverId: string, userId: string): Promise<{
+  totalGames: number;
+  wins: number;
+  losses: number;
+  winrate: number;
+}> {
+  const [total, wins, losses] = await Promise.all([
+    prisma.betLog.count({ where: { serverId, userId } }),
+    prisma.betLog.count({ where: { serverId, userId, outcome: 'win' } }),
+    prisma.betLog.count({ where: { serverId, userId, outcome: 'lose' } }),
+  ]);
+  const decisive = wins + losses;
+  const winrate = decisive > 0 ? Math.round((wins / decisive) * 100) : 0;
+  return { totalGames: total, wins, losses, winrate };
+}
+
+/** Количество побед в боях арены по формату (или суммарно). */
+export async function getArenaFightWinsCount(
+  serverId: string,
+  userId: string,
+  eventType?: string,
+): Promise<number> {
+  const where: { serverId: string; userId: string; eventType?: string } = {
+    serverId,
+    userId,
+  };
+  if (eventType) where.eventType = eventType;
+  return prisma.arenaFightWin.count({ where });
+}
+
 /**
  * Проверяет, имеет ли пользователь VIP-роль на сервере.
  * memberRoleIds - массив ID ролей, которые есть у пользователя.
@@ -156,17 +242,34 @@ export async function getVipMultiplier(serverId: string, memberRoleIds: string[]
 
 /**
  * Рассчитывает итоговую выплату с учётом:
- *  - DEFAULT_RTP (базовый возврат, например 0.96)
- *  - GLOBAL_COMMISSION (комиссия казино, например 0.02)
+ *  - DEFAULT_RTP (базовый возврат)
+ *  - commission (комиссия с выигрыша, 0.02 = 2%; если не передана — из ENV)
  *  - VIP-множитель
- *
- * rawPayout - «сырая» выплата до коррекций (например betAmount * 2).
  */
-export function calculatePayout(rawPayout: number, vipMultiplier: number): number {
+export function calculatePayout(
+  rawPayout: number,
+  vipMultiplier: number,
+  commission?: number,
+): number {
+  const comm = commission ?? ENV.GLOBAL_COMMISSION;
   const afterRtp = rawPayout * ENV.DEFAULT_RTP;
-  const afterCommission = afterRtp * (1 - ENV.GLOBAL_COMMISSION);
+  const afterCommission = afterRtp * (1 - comm);
   const afterVip = afterCommission * vipMultiplier;
   return Math.floor(afterVip);
+}
+
+/** Зачислить комиссию с выигрыша на бизнес-счёт админа (если настроен). Вызывать при выплате в играх. */
+export async function creditAdminCommissionFromPayout(
+  serverId: string,
+  rawPayout: number,
+  commissionRate?: number,
+): Promise<void> {
+  if (rawPayout <= 0) return;
+  const comm = commissionRate ?? ENV.GLOBAL_COMMISSION;
+  const amount = Math.floor(rawPayout * ENV.DEFAULT_RTP * comm);
+  if (amount <= 0) return;
+  const { creditAdminBusinessBalance } = await import('../config/serverConfigService');
+  await creditAdminBusinessBalance(serverId, amount);
 }
 
 

@@ -12,7 +12,7 @@ import {
 } from 'discord.js';
 import crypto from 'node:crypto';
 import { UI_CONFIG } from '../config/ui';
-import { ensureServerConfig } from '../config/serverConfigService';
+import { ensureServerConfig, getServerConfig } from '../config/serverConfigService';
 import { getOrCreateProfile, adjustBalance, calculatePayout, getVipMultiplier } from '../services/economy';
 import { logBet } from '../services/logs';
 import { checkBetPerMinuteLimit, checkWinPerHourLimit } from '../services/limits';
@@ -45,14 +45,81 @@ function drawCard(): string {
   return DECK_CARDS[crypto.randomInt(0, DECK_CARDS.length)];
 }
 
+// ─── Интервенция PvP (2 игрока, по очереди карта, оба пас — победитель или сгорание) ───
+
+const DECK_PVP: string[] = (() => {
+  const out: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    for (const c of DECK_CARDS) out.push(c);
+  }
+  return out;
+})();
+
+function createShuffledPvPDeck(): string[] {
+  const deck = [...DECK_PVP];
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+}
+
+function interventionPvPKey(serverId: string, p1: string, p2: string): string {
+  const [a, b] = [p1, p2].sort();
+  return `interventionPvP:${serverId}:${a}:${b}`;
+}
+
+export interface InterventionPvPSession {
+  player1Id: string;
+  player2Id: string;
+  stake: number;
+  deck: string[];
+  p1Cards: string[];
+  p2Cards: string[];
+  p1Total: number;
+  p2Total: number;
+  p1Stood: boolean;
+  p2Stood: boolean;
+  p1Bust: boolean;
+  p2Bust: boolean;
+  currentTurn: '1' | '2';
+  phase: 'playing' | 'done';
+  aceChoice: '1' | '2' | null; // кто выбирает туз
+  seed: string;
+}
+
+export function buildInterventionChallengeEmbed(challengerId: string, opponentId: string, suggestedStake?: number) {
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.INTERVENTION} Интервенция 21.5 — вызов`)
+    .setDescription(
+      `<@${challengerId}> вызывает <@${opponentId}> на Интервенцию 21.5!\n\n` +
+        '**Правила:** по очереди тянете карту (Ещё / Пас). Игра заканчивается, когда **оба** сделали Пас. Ближе к 21.5 — победа и банк. Если оба перебрали — ставки **сгорают**.\n\n' +
+        (suggestedStake ? `Предложенная ставка: **${suggestedStake}** с каждого.\n\n` : '') +
+        `<@${opponentId}>, принять или отказаться?`,
+    )
+    .setColor(UI_CONFIG.COLORS.INTERVENTION);
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`interventionPvP:accept:${challengerId}:${opponentId}`)
+      .setLabel('Принять')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`interventionPvP:decline:${challengerId}:${opponentId}`)
+      .setLabel('Отказаться')
+      .setStyle(ButtonStyle.Danger),
+  );
+  return { embeds: [embed], components: [row] };
+}
+
 export function showInterventionBetModal(interaction: any) {
   const modal = new ModalBuilder()
     .setCustomId('intervention:betModal')
-    .setTitle('Интервенция 21.5 - ставка');
+    .setTitle('Интервенция 21.5 — ставка');
 
   const input = new TextInputBuilder()
     .setCustomId('bet_amount')
-    .setLabel('Сумма ставки')
+    .setLabel('Сколько септимов на кон?')
     .setStyle(TextInputStyle.Short)
     .setRequired(true);
 
@@ -139,7 +206,7 @@ async function renderInterventionState(
   lines.push(`Карты: ${cardsStr}`);
 
   if (session.pendingAceCard) {
-    lines.push(`\nВы вытянули **Туз**! Выберите значение:`);
+    lines.push(`\nВытянут **Туз** — выбери значение:`);
 
     const embed = new EmbedBuilder()
       .setTitle('🃏 Интервенция 21.5')
@@ -156,7 +223,7 @@ async function renderInterventionState(
   }
 
   lines.push(`Сумма: **${session.total}**`);
-  lines.push(`Ставка: **${session.betAmount}**`);
+  lines.push(`Ставка: **${session.betAmount}** септимов`);
 
   const embed = new EmbedBuilder()
     .setTitle('🃏 Интервенция 21.5')
@@ -164,7 +231,7 @@ async function renderInterventionState(
     .setColor(UI_CONFIG.COLORS.INTERVENTION);
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId('intervention:hit').setLabel('Ещё').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('intervention:hit').setLabel('Ещё карту').setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId('intervention:stand').setLabel('Хватит').setStyle(ButtonStyle.Danger),
   );
 
@@ -179,7 +246,14 @@ export async function handleInterventionButton(interaction: ButtonInteraction) {
   const { customId } = interaction;
 
   if (customId === 'intervention:bet') {
-    return showInterventionBetModal(interaction);
+    return interaction.reply({
+      content: `${UI_CONFIG.EMOJI.INFO} Интервенция 21.5 только с другим игроком: \`/intervention opponent:@игрок\` или кнопка в канале игр.`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (customId.startsWith('interventionPvP:')) {
+    return handleInterventionPvPButton(interaction, serverId, customId);
   }
 
   const sessionKey = `intervention:${serverId}:${userId}`;
@@ -255,24 +329,33 @@ async function finishIntervention(
   let outcome = 'lose';
 
   if (reason === 'bust') {
-    lines.push(`\n${UI_CONFIG.EMOJI.LOSS} Перебор! Вы проиграли.`);
+    lines.push(`\n${UI_CONFIG.EMOJI.LOSS} Перебор — ставка ушла в Флягу.`);
   } else if (reason === 'under') {
-    lines.push(`\n${UI_CONFIG.EMOJI.LOSS} Меньше 17 - проигрыш.`);
+    lines.push(`\n${UI_CONFIG.EMOJI.LOSS} Меньше 17 — проигрыш.`);
   } else {
-    // stand - считаем выплату с RTP, комиссией и VIP
     const vipMul = await getVipMultiplier(serverId, session.memberRoleIds);
+    const config = await getServerConfig(serverId);
     if (session.total === 21.5) {
-      payout = calculatePayout(session.betAmount * 5, vipMul);
+      const raw5 = session.betAmount * 5;
+      payout = calculatePayout(raw5, vipMul, config?.casinoCommission);
+      const { creditAdminCommissionFromPayout } = await import('../services/economy');
+      await creditAdminCommissionFromPayout(guild.id, raw5, config?.casinoCommission);
       outcome = 'win';
-      lines.push(`\n${UI_CONFIG.EMOJI.WIN} Ровно 21.5! Выигрыш x5 = **${payout}**!`);
+      lines.push(`\n${UI_CONFIG.EMOJI.WIN} Ровно 21.5! Выигрыш x5 = **${payout}** септимов!`);
     } else if (session.total === 21) {
-      payout = calculatePayout(session.betAmount * 2, vipMul);
+      const raw2 = session.betAmount * 2;
+      payout = calculatePayout(raw2, vipMul, config?.casinoCommission);
+      const { creditAdminCommissionFromPayout } = await import('../services/economy');
+      await creditAdminCommissionFromPayout(guild.id, raw2, config?.casinoCommission);
       outcome = 'win';
-      lines.push(`\n${UI_CONFIG.EMOJI.WIN} 21! Выигрыш x2 = **${payout}**!`);
+      lines.push(`\n${UI_CONFIG.EMOJI.WIN} 21! Выигрыш x2 = **${payout}** септимов!`);
     } else if (session.total >= 17 && session.total < 21) {
-      payout = calculatePayout(session.betAmount * 1.5, vipMul);
+      const raw15 = session.betAmount * 1.5;
+      payout = calculatePayout(raw15, vipMul, config?.casinoCommission);
+      const { creditAdminCommissionFromPayout } = await import('../services/economy');
+      await creditAdminCommissionFromPayout(guild.id, raw15, config?.casinoCommission);
       outcome = 'win';
-      lines.push(`\n${UI_CONFIG.EMOJI.WIN} Выигрыш x1.5 = **${payout}**!`);
+      lines.push(`\n${UI_CONFIG.EMOJI.WIN} Выигрыш x1.5 = **${payout}** септимов!`);
     }
   }
 
@@ -294,16 +377,312 @@ async function finishIntervention(
   lines.push(`\nБаланс: **${profile.balance}**`);
 
   const embed = new EmbedBuilder()
-    .setTitle('🃏 Интервенция 21.5 - Результат')
+    .setTitle('🃏 Интервенция 21.5 — Результат')
     .setDescription(lines.join('\n'))
     .setColor(UI_CONFIG.COLORS.INTERVENTION);
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId('intervention:bet')
-      .setLabel('Играть снова')
+      .setLabel('Ещё разок')
       .setStyle(ButtonStyle.Success),
   );
 
   return interaction.update({ embeds: [embed], components: [row] });
+}
+
+async function handleInterventionPvPButton(
+  interaction: ButtonInteraction,
+  serverId: string,
+  customId: string,
+) {
+  const parts = customId.split(':');
+  const action = parts[1];
+  const challengerId = parts[2];
+  const opponentId = parts[3];
+
+  if (action === 'decline') {
+    if (interaction.user.id !== opponentId) {
+      return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Только вызванный может ответить.`, flags: MessageFlags.Ephemeral });
+    }
+    const embed = new EmbedBuilder()
+      .setTitle(`${UI_CONFIG.EMOJI.INTERVENTION} Интервенция — отказ`)
+      .setDescription(`<@${opponentId}> не принял вызов.`)
+      .setColor(UI_CONFIG.COLORS.INTERVENTION);
+    return interaction.update({ embeds: [embed], components: [] });
+  }
+
+  if (action === 'accept') {
+    if (interaction.user.id !== opponentId) {
+      return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Только вызванный может принять.`, flags: MessageFlags.Ephemeral });
+    }
+    const modal = new ModalBuilder()
+      .setCustomId(`interventionPvP:betModal:${challengerId}:${opponentId}`)
+      .setTitle('Интервенция 21.5 — ставка с каждого');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('stake')
+          .setLabel('Ставка (септимы)')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true),
+      ),
+    );
+    return interaction.showModal(modal);
+  }
+
+  const key = interventionPvPKey(serverId, challengerId, opponentId);
+  const session = await getSession<InterventionPvPSession>(key);
+  if (!session || session.phase !== 'playing') {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Сессия не найдена или игра завершена.`, flags: MessageFlags.Ephemeral });
+  }
+
+  const p1 = session.player1Id;
+  const p2 = session.player2Id;
+  const currentId = session.currentTurn === '1' ? p1 : p2;
+  if (interaction.user.id !== currentId) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Сейчас ход <@${currentId}>.`, flags: MessageFlags.Ephemeral });
+  }
+
+  if (session.aceChoice) {
+    if (action !== 'ace1' && action !== 'ace11') {
+      return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Выбери значение туза: 1 или 11.`, flags: MessageFlags.Ephemeral });
+    }
+    const aceVal = action === 'ace11' ? 11 : 1;
+    const who = session.aceChoice;
+    if (who === '1') session.p1Total += aceVal;
+    else session.p2Total += aceVal;
+    session.aceChoice = null;
+    await setSession(key, session);
+    if (who === '1' && session.p1Total > 21.5) session.p1Bust = true;
+    if (who === '2' && session.p2Total > 21.5) session.p2Bust = true;
+    if ((who === '1' && session.p1Bust) || (who === '2' && session.p2Bust)) {
+      session.currentTurn = who === '1' ? '2' : '1';
+      await setSession(key, session);
+      const bothDone = (session.p1Stood || session.p1Bust) && (session.p2Stood || session.p2Bust);
+      if (bothDone) return finishInterventionPvP(interaction, key, session);
+    }
+    return renderInterventionPvPState(interaction, key, session);
+  }
+
+  if (action === 'stand') {
+    if (session.currentTurn === '1') session.p1Stood = true;
+    else session.p2Stood = true;
+    session.currentTurn = session.currentTurn === '1' ? '2' : '1';
+    await setSession(key, session);
+    const bothDone = (session.p1Stood || session.p1Bust) && (session.p2Stood || session.p2Bust);
+    if (bothDone) return finishInterventionPvP(interaction, key, session);
+    return renderInterventionPvPState(interaction, key, session);
+  }
+
+  if (action === 'hit') {
+    if (session.deck.length === 0) {
+      return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Колода пуста.`, flags: MessageFlags.Ephemeral });
+    }
+    const card = session.deck.pop()!;
+    if (session.currentTurn === '1') {
+      session.p1Cards.push(card);
+      if (isAce(card)) {
+        session.aceChoice = '1';
+        await setSession(key, session);
+        return renderInterventionPvPAceChoice(interaction, key, session, '1');
+      }
+      session.p1Total += cardValue(card);
+      if (session.p1Total > 21.5) session.p1Bust = true;
+    } else {
+      session.p2Cards.push(card);
+      if (isAce(card)) {
+        session.aceChoice = '2';
+        await setSession(key, session);
+        return renderInterventionPvPAceChoice(interaction, key, session, '2');
+      }
+      session.p2Total += cardValue(card);
+      if (session.p2Total > 21.5) session.p2Bust = true;
+    }
+    await setSession(key, session);
+    const curBust = session.currentTurn === '1' ? session.p1Bust : session.p2Bust;
+    if (curBust) {
+      session.currentTurn = session.currentTurn === '1' ? '2' : '1';
+      await setSession(key, session);
+      const bothDone = (session.p1Stood || session.p1Bust) && (session.p2Stood || session.p2Bust);
+      if (bothDone) return finishInterventionPvP(interaction, key, session);
+    }
+    return renderInterventionPvPState(interaction, key, session);
+  }
+
+  return interaction.reply({ content: `${UI_CONFIG.EMOJI.WARNING} Неизвестное действие.`, flags: MessageFlags.Ephemeral });
+}
+
+function renderInterventionPvPAceChoice(
+  interaction: ButtonInteraction,
+  key: string,
+  session: InterventionPvPSession,
+  who: '1' | '2',
+) {
+  const p1 = session.player1Id;
+  const p2 = session.player2Id;
+  const lines: string[] = [
+    `Банк: **${session.stake * 2}** септимов`,
+    `<@${p1}>: ${session.p1Cards.map(c => `\`${c}\``).join(' ')} → **${session.p1Total}**${session.p1Stood ? ' (пас)' : ''}${session.p1Bust ? ' (перебор)' : ''}`,
+    `<@${p2}>: ${session.p2Cards.map(c => `\`${c}\``).join(' ')} → **${session.p2Total}**${session.p2Stood ? ' (пас)' : ''}${session.p2Bust ? ' (перебор)' : ''}`,
+    '',
+    `<@${who === '1' ? p1 : p2}>, выпал **Туз**. Выбери значение:`,
+  ];
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.INTERVENTION} Интервенция 21.5`)
+    .setDescription(lines.join('\n'))
+    .setColor(UI_CONFIG.COLORS.INTERVENTION);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`interventionPvP:ace1:${p1}:${p2}`).setLabel('Туз = 1').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`interventionPvP:ace11:${p1}:${p2}`).setLabel('Туз = 11').setStyle(ButtonStyle.Primary),
+  );
+  return interaction.update({ embeds: [embed], components: [row] });
+}
+
+function renderInterventionPvPState(
+  interaction: ButtonInteraction,
+  key: string,
+  session: InterventionPvPSession,
+) {
+  const p1 = session.player1Id;
+  const p2 = session.player2Id;
+  const currentId = session.currentTurn === '1' ? p1 : p2;
+  const lines: string[] = [
+    `Банк: **${session.stake * 2}** септимов`,
+    `<@${p1}>: ${session.p1Cards.map(c => `\`${c}\``).join(' ')} → **${session.p1Total}**${session.p1Stood ? ' (пас)' : ''}${session.p1Bust ? ' (перебор)' : ''}`,
+    `<@${p2}>: ${session.p2Cards.map(c => `\`${c}\``).join(' ')} → **${session.p2Total}**${session.p2Stood ? ' (пас)' : ''}${session.p2Bust ? ' (перебор)' : ''}`,
+    '',
+    `Ход: <@${currentId}> — Ещё карту или Пас?`,
+  ];
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.INTERVENTION} Интервенция 21.5`)
+    .setDescription(lines.join('\n'))
+    .setColor(UI_CONFIG.COLORS.INTERVENTION);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`interventionPvP:hit:${p1}:${p2}`).setLabel('Ещё карту').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`interventionPvP:stand:${p1}:${p2}`).setLabel('Пас').setStyle(ButtonStyle.Danger),
+  );
+  return interaction.update({ embeds: [embed], components: [row] });
+}
+
+async function finishInterventionPvP(
+  interaction: ButtonInteraction,
+  key: string,
+  session: InterventionPvPSession,
+) {
+  const p1 = session.player1Id;
+  const p2 = session.player2Id;
+  const serverId = interaction.guild!.id;
+  await deleteSession(key);
+
+  const pot = session.stake * 2;
+  let winnerId: string | null = null;
+  if (session.p1Bust && session.p2Bust) {
+    winnerId = null;
+  } else if (session.p1Bust) {
+    winnerId = p2;
+  } else if (session.p2Bust) {
+    winnerId = p1;
+  } else {
+    const t1 = session.p1Total;
+    const t2 = session.p2Total;
+    if (t1 > 21.5 && t2 > 21.5) winnerId = null;
+    else if (t1 > 21.5) winnerId = p2;
+    else if (t2 > 21.5) winnerId = p1;
+    else if (t1 > t2) winnerId = p1;
+    else if (t2 > t1) winnerId = p2;
+    else winnerId = null;
+  }
+
+  const lines: string[] = [
+    `<@${p1}>: ${session.p1Cards.map(c => `\`${c}\``).join(' ')} → **${session.p1Total}**${session.p1Bust ? ' (перебор)' : ''}`,
+    `<@${p2}>: ${session.p2Cards.map(c => `\`${c}\``).join(' ')} → **${session.p2Total}**${session.p2Bust ? ' (перебор)' : ''}`,
+    '',
+  ];
+
+  if (winnerId) {
+    await adjustBalance({ serverId, userId: winnerId, delta: pot, reason: 'intervention_pvp_win' });
+    await logBet({ serverId, userId: winnerId, gameType: 'intervention', betAmount: session.stake, payoutAmount: pot, outcome: 'win', seed: session.seed });
+    const loserId = winnerId === p1 ? p2 : p1;
+    await logBet({ serverId, userId: loserId, gameType: 'intervention', betAmount: session.stake, payoutAmount: 0, outcome: 'lose', seed: session.seed });
+    lines.push(`${UI_CONFIG.EMOJI.WIN} Победитель: <@${winnerId}> забирает **${pot}** септимов!`);
+  } else {
+    lines.push(`${UI_CONFIG.EMOJI.LOSS} Оба перебрали или ничья — ставки **сгорают**.`);
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.INTERVENTION} Интервенция 21.5 — итог`)
+    .setDescription(lines.join('\n'))
+    .setColor(UI_CONFIG.COLORS.INTERVENTION);
+  return interaction.update({ embeds: [embed], components: [] });
+}
+
+export async function handleInterventionPvPBetModal(interaction: ModalSubmitInteraction) {
+  if (!interaction.guild) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Только на сервере.`, flags: MessageFlags.Ephemeral });
+  }
+  const parts = interaction.customId.split(':');
+  const challengerId = parts[2];
+  const opponentId = parts[3];
+  if (interaction.user.id !== opponentId) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Только принявший вызов вводит ставку.`, flags: MessageFlags.Ephemeral });
+  }
+
+  const stakeRaw = interaction.fields.getTextInputValue('stake');
+  const stake = Number.parseInt(stakeRaw, 10);
+  if (Number.isNaN(stake) || stake <= 0) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Некорректная ставка.`, flags: MessageFlags.Ephemeral });
+  }
+  const serverId = interaction.guild.id;
+  const config = await ensureServerConfig(serverId);
+  if (stake < config.minBet || stake > config.maxBet) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Ставка: ${config.minBet}–${config.maxBet}.`, flags: MessageFlags.Ephemeral });
+  }
+  const prof1 = await getOrCreateProfile(serverId, challengerId);
+  const prof2 = await getOrCreateProfile(serverId, opponentId);
+  if (prof1.balance < stake || prof2.balance < stake) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} У кого-то недостаточно средств.`, flags: MessageFlags.Ephemeral });
+  }
+
+  await adjustBalance({ serverId, userId: challengerId, delta: -stake, reason: 'intervention_pvp_bet' });
+  await adjustBalance({ serverId, userId: opponentId, delta: -stake, reason: 'intervention_pvp_bet' });
+
+  const deck = createShuffledPvPDeck();
+  const session: InterventionPvPSession = {
+    player1Id: challengerId,
+    player2Id: opponentId,
+    stake,
+    deck,
+    p1Cards: [],
+    p2Cards: [],
+    p1Total: 0,
+    p2Total: 0,
+    p1Stood: false,
+    p2Stood: false,
+    p1Bust: false,
+    p2Bust: false,
+    currentTurn: '1',
+    phase: 'playing',
+    aceChoice: null,
+    seed: crypto.randomUUID(),
+  };
+  const key = interventionPvPKey(serverId, challengerId, opponentId);
+  await setSession(key, session);
+
+  const lines: string[] = [
+    `Банк: **${stake * 2}** септимов`,
+    `<@${challengerId}>: (нет карт) → **0**`,
+    `<@${opponentId}>: (нет карт) → **0**`,
+    '',
+    `Ход: <@${challengerId}> — Ещё карту или Пас?`,
+  ];
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.INTERVENTION} Интервенция 21.5`)
+    .setDescription(lines.join('\n'))
+    .setColor(UI_CONFIG.COLORS.INTERVENTION);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`interventionPvP:hit:${challengerId}:${opponentId}`).setLabel('Ещё карту').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`interventionPvP:stand:${challengerId}:${opponentId}`).setLabel('Пас').setStyle(ButtonStyle.Danger),
+  );
+  return interaction.reply({ embeds: [embed], components: [row] });
 }

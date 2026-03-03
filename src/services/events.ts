@@ -1,7 +1,20 @@
-import { EmbedBuilder, type Client, type TextChannel } from 'discord.js';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
+  EmbedBuilder,
+  GuildScheduledEventEntityType,
+  GuildScheduledEventPrivacyLevel,
+  StringSelectMenuBuilder,
+  type Client,
+  type Guild,
+  type TextChannel,
+} from 'discord.js';
 import { prisma } from '../db/client';
-import { getServerConfig } from '../config/serverConfigService';
+import { getServerConfig, creditAdminBusinessBalance } from '../config/serverConfigService';
 import { UI_CONFIG } from '../config/ui';
+import { formatTamrielDate } from '../utils/tamrielDate';
 
 // ─── Типы событий и шаблоны ───
 
@@ -17,8 +30,37 @@ export const EVENT_TYPES: Record<string, { label: string; emoji: string; color: 
   custom:       { label: 'Пользовательское',       emoji: '📢', color: UI_CONFIG.COLORS.EVENT_CUSTOM },
 };
 
+/** Типы для арены (бои и турниры): выбор при [Создать событие] в канале админа */
+export const ARENA_EVENT_TYPES: Record<string, { label: string; emoji: string; needsTeamSize?: boolean }> = {
+  white_flag:     { label: 'Белый флаг (бои 1 на 1)',     emoji: '🏳️' },
+  team_fight:     { label: 'Командные бои (2 на 2 и т.д.)', emoji: '👥', needsTeamSize: true },
+  funeral_fight:  { label: 'Похоронный бой (1 на 1, насмерть)', emoji: '⚰️' },
+  tug:            { label: 'Игра в канат',                emoji: '🪢' },
+  poker_tournament: { label: 'Турнир в покер',            emoji: '🎰' },
+};
+
 function getEventMeta(eventType: string) {
   return EVENT_TYPES[eventType] ?? EVENT_TYPES.custom;
+}
+
+/** Панель для канала админа: кнопка [Создать событие] */
+export function buildAdminPanelPayload(): { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] } {
+  const embed = new EmbedBuilder()
+    .setTitle('🥊 Меню мероприятий')
+    .setDescription(
+      'Нажмите **Создать событие**, чтобы выбрать тип мероприятия и заполнить форму.\n' +
+        'Бои и турниры публикуются в канале **Арена** (настраивается в Настройках).',
+    )
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT);
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId('arena:createEvent')
+      .setLabel('Создать событие')
+      .setStyle(ButtonStyle.Primary),
+  );
+
+  return { embeds: [embed], components: [row] };
 }
 
 // ─── Форматирование даты ───
@@ -271,8 +313,965 @@ export async function createEvent(data: {
   channelId?: string;
   prize?: string;
   maxPlayers?: number;
+  entryFee?: number | null;
+  coverImageUrl?: string | null;
+  teamSize?: number | null;
+  place?: string | null;
 }) {
   return prisma.event.create({ data });
+}
+
+/** Эмбед анонса боя/турнира для канала арены (до старта). При передаче participants и prizePoolBonus показывается итоговая призовая сумма и комиссия 10%. */
+export function buildArenaAnnounceEmbed(event: {
+  id: number;
+  title: string;
+  eventType: string;
+  scheduledAt: Date;
+  entryFee: number | null;
+  coverImageUrl: string | null;
+  participants?: { userId: string }[];
+  prizePoolBonus?: number;
+}) {
+  const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType, emoji: '🥊' };
+  const whenTamriel = formatTamrielDate(event.scheduledAt);
+  const fields: { name: string; value: string; inline: boolean }[] = [
+    { name: 'Формат', value: meta.label, inline: true },
+    { name: 'Когда', value: whenTamriel, inline: true },
+    { name: 'Стартовый взнос', value: `${event.entryFee ?? 0} септимов\n_списывается с баланса при записи_`, inline: true },
+  ];
+
+  const participants = event.participants ?? [];
+  const bonus = event.prizePoolBonus ?? 0;
+  const totalPool = participants.length * (event.entryFee ?? 0) + bonus;
+  if (totalPool > 0) {
+    const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
+    fields.push(
+      { name: 'Призовой фонд (всего)', value: `${totalPool} септимов`, inline: true },
+      { name: 'Комиссия 10%', value: `${commission} септимов`, inline: true },
+      { name: 'На призы', value: `${toPrizes} септимов`, inline: true },
+    );
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle(`${meta.emoji} ${event.title}`)
+    .addFields(fields)
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setTimestamp();
+
+  if (event.coverImageUrl) embed.setImage(event.coverImageUrl);
+  return embed;
+}
+
+/** Эмбед «Турнир начат» для канала арены и канала событий (тамриэльская дата, призовой фонд с учётом комиссии 10%) */
+export function buildArenaStartedEmbed(event: {
+  title: string;
+  eventType: string;
+  scheduledAt: Date;
+  coverImageUrl: string | null;
+  participants: { userId: string }[];
+  entryFee: number | null;
+  prizePoolBonus: number;
+}) {
+  const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType, emoji: '🥊' };
+  const bracketLines = buildBracketLines(event.participants);
+  const totalPool = event.participants.length * (event.entryFee ?? 0) + event.prizePoolBonus;
+  const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
+  const whenTamriel = formatTamrielDate(event.scheduledAt);
+
+  const embed = new EmbedBuilder()
+    .setTitle(`${meta.emoji} ${event.title}`)
+    .addFields(
+      { name: 'Формат', value: meta.label, inline: true },
+      { name: 'Когда', value: whenTamriel, inline: true },
+      { name: 'На призы', value: `${toPrizes} септимов`, inline: true },
+      { name: 'Комиссия 10%', value: `${commission} септимов`, inline: true },
+      { name: 'Турнирная таблица', value: bracketLines.length > 0 ? bracketLines.map((l) => `• ${l}`).join('\n') : '—', inline: false },
+    )
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setTimestamp();
+
+  if (event.coverImageUrl) embed.setImage(event.coverImageUrl);
+  return embed;
+}
+
+/** Кнопки под анонсом в арене */
+export function buildArenaAnnounceButtons(eventId: number) {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`arena:signUp:${eventId}`)
+      .setLabel('Записаться на турнир')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`arena:unsign:${eventId}`)
+      .setLabel('Отказаться от турнира')
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/** Покер и канат публикуются в канал событий, остальные — в арену */
+function getAnnounceChannelId(config: Record<string, unknown>, eventType: string): string | null {
+  const arenaChannelId = (config as { arenaChannelId?: string | null })?.arenaChannelId ?? null;
+  const eventsChannelId = (config as { eventsChannelId?: string | null })?.eventsChannelId ?? null;
+  const isPokerOrTug = eventType === 'poker_tournament' || eventType === 'tug';
+  return isPokerOrTug ? (eventsChannelId ?? arenaChannelId) : arenaChannelId;
+}
+
+/** Discord Scheduled Event + кнопки (без эмбеда) для всех типов арены */
+const ARENA_DISCORD_EVENT_TYPES = ['white_flag', 'team_fight', 'funeral_fight', 'poker_tournament', 'tug'] as const;
+
+function buildArenaDiscordEventDescription(event: {
+  eventType: string;
+  scheduledAt: Date;
+  entryFee: number | null;
+}): string {
+  const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType };
+  const whenTamriel = formatTamrielDate(event.scheduledAt);
+  const fee = event.entryFee ?? 0;
+  return [
+    `**Формат:** ${meta.label}`,
+    `**Когда:** ${whenTamriel}`,
+    `**Стартовый взнос:** ${fee} септимов (списывается с баланса при записи)`,
+  ].join('\n');
+}
+
+async function ensureArenaDiscordScheduledEvent(
+  client: Client,
+  event: {
+    id: number;
+    serverId: string;
+    title: string;
+    eventType: string;
+    scheduledAt: Date;
+    entryFee: number | null;
+    place?: string | null;
+    discordScheduledEventId?: string | null;
+  },
+): Promise<string | null> {
+  if (!ARENA_DISCORD_EVENT_TYPES.includes(event.eventType as (typeof ARENA_DISCORD_EVENT_TYPES)[number])) return null;
+  try {
+    const guild = await client.guilds.fetch(event.serverId).catch(() => null) as Guild | null;
+    if (!guild) return null;
+
+    const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType, emoji: '🥊' };
+    const name = `${meta.emoji} ${event.title}`.slice(0, 100);
+    const description = buildArenaDiscordEventDescription(event).slice(0, 1000);
+    const start = new Date(event.scheduledAt);
+    const end = new Date(start.getTime() + 4 * 60 * 60 * 1000);
+    const location = (event.place?.trim() || 'Крысиная Нора').slice(0, 100);
+
+    if (event.discordScheduledEventId) {
+      const existing = await guild.scheduledEvents.fetch(event.discordScheduledEventId).catch(() => null);
+      if (existing?.url) return existing.url;
+    }
+
+    const scheduledEvent = await guild.scheduledEvents.create({
+      name,
+      description: description || undefined,
+      scheduledStartTime: start,
+      scheduledEndTime: end,
+      privacyLevel: GuildScheduledEventPrivacyLevel.GuildOnly,
+      entityType: GuildScheduledEventEntityType.External,
+      entityMetadata: { location },
+    });
+
+    await prisma.event.update({
+      where: { id: event.id },
+      data: { discordScheduledEventId: scheduledEvent.id } as Record<string, unknown>,
+    });
+    return scheduledEvent.url;
+  } catch (err) {
+    console.error('[Events] Failed to create arena Discord scheduled event:', err);
+    return null;
+  }
+}
+
+/** Отправить анонс в канал арены или событий. Для типов из ARENA_DISCORD_EVENT_TYPES: только блок Discord-события + кнопки (без эмбеда). */
+export async function sendArenaAnnounce(
+  client: Client,
+  event: { id: number; title: string; eventType: string; scheduledAt: Date; entryFee: number | null; coverImageUrl: string | null; serverId: string; place?: string | null; discordScheduledEventId?: string | null },
+): Promise<string | null> {
+  const config = await getServerConfig(event.serverId);
+  const channelId = getAnnounceChannelId(config as Record<string, unknown>, event.eventType);
+  if (!channelId) return null;
+
+  const channel = await client.channels.fetch(channelId).catch(() => null) as TextChannel | null;
+  if (!channel?.isTextBased()) return null;
+
+  const isDiscordEventType = ARENA_DISCORD_EVENT_TYPES.includes(event.eventType as (typeof ARENA_DISCORD_EVENT_TYPES)[number]);
+  let eventUrl: string | null = null;
+  if (isDiscordEventType) {
+    eventUrl = await ensureArenaDiscordScheduledEvent(client, event);
+  }
+
+  const row = buildArenaAnnounceButtons(event.id);
+
+  // Только блок Discord-события + кнопки (без эмбеда) — для похоронный, командный, белый флаг, покер, канат
+  if (eventUrl) {
+    const msg = await channel.send({ content: eventUrl, components: [row] }).catch(() => null);
+    if (!msg) return null;
+    await prisma.event.update({
+      where: { id: event.id },
+      data: { arenaMessageId: msg.id, announced: true },
+    });
+    return msg.id;
+  }
+
+  // Fallback: эмбед + кнопки (для старых типов или при ошибке создания Discord-события)
+  const embed = buildArenaAnnounceEmbed(event);
+  const msg = await channel.send({ embeds: [embed], components: [row] }).catch(() => null);
+  if (!msg) return null;
+  await prisma.event.update({
+    where: { id: event.id },
+    data: { arenaMessageId: msg.id, announced: true },
+  });
+  return msg.id;
+}
+
+/** Обновить сообщение-анонс (при изменении участников или призового бонуса). Если используется блок Discord-события — эмбед не обновляется. */
+export async function updateArenaAnnounce(client: Client, eventId: number): Promise<void> {
+  const event = await prisma.event.findUnique({
+    where: { id: eventId },
+    include: { participants: true },
+  });
+  if (!event?.arenaMessageId || event.serverId == null) return;
+  // Сообщение без эмбеда (только Discord event block + кнопки) — нечего обновлять
+  if (event.discordScheduledEventId) return;
+
+  const config = await getServerConfig(event.serverId);
+  const channelId = getAnnounceChannelId(config as Record<string, unknown>, event.eventType);
+  if (!channelId) return;
+  const channel = await client.channels.fetch(channelId).catch(() => null) as TextChannel | null;
+  if (!channel?.isTextBased()) return;
+  try {
+    const msg = await channel.messages.fetch(event.arenaMessageId);
+    const embed = buildArenaAnnounceEmbed({
+      id: event.id,
+      title: event.title,
+      eventType: event.eventType,
+      scheduledAt: event.scheduledAt,
+      entryFee: event.entryFee,
+      coverImageUrl: event.coverImageUrl,
+      participants: event.participants,
+      prizePoolBonus: event.prizePoolBonus ?? 0,
+    });
+    await msg.edit({ embeds: [embed] });
+  } catch {
+    // Сообщение удалено или нет доступа
+  }
+}
+
+/** Удалить сообщение «Ставки на турнир» при завершении (ищем в канале арены, затем в тикетах) */
+export async function deleteArenaBetMessage(client: Client, eventId: number): Promise<void> {
+  const event = await prisma.event.findUnique({
+    where: { id: eventId },
+    select: { arenaBetMessageId: true, serverId: true, eventType: true },
+  });
+  if (!event?.arenaBetMessageId) return;
+  const config = await getServerConfig(event.serverId) as { arenaChannelId?: string | null; ticketsChannelId?: string | null; eventsChannelId?: string | null };
+  const isPokerOrTug = event.eventType === 'poker_tournament' || event.eventType === 'tug';
+  const channelIds = [
+    isPokerOrTug ? config?.eventsChannelId : config?.arenaChannelId,
+    config?.ticketsChannelId,
+  ].filter(Boolean) as string[];
+  for (const chId of channelIds) {
+    try {
+      const ch = await client.channels.fetch(chId).catch(() => null) as TextChannel | null;
+      if (!ch?.isTextBased()) continue;
+      const msg = await ch.messages.fetch(event.arenaBetMessageId);
+      await msg.delete().catch(() => {});
+      break;
+    } catch {
+      // Сообщение не в этом канале — пробуем следующий
+    }
+  }
+  await prisma.event.update({
+    where: { id: eventId },
+    data: { arenaBetMessageId: null },
+  });
+}
+
+// ─── Участники арены ───
+
+export async function getEventParticipants(eventId: number) {
+  return prisma.eventParticipant.findMany({
+    where: { eventId },
+    orderBy: { id: 'asc' },
+  });
+}
+
+export async function addEventParticipant(eventId: number, data: {
+  userId: string;
+  name?: string | null;
+  primeTime?: string | null;
+  weaponType?: string | null;
+  armorType?: string | null;
+  paidAmount: number;
+}) {
+  return prisma.eventParticipant.upsert({
+    where: {
+      eventId_userId: { eventId, userId: data.userId },
+    },
+    create: {
+      eventId,
+      userId: data.userId,
+      name: data.name,
+      primeTime: data.primeTime,
+      weaponType: data.weaponType,
+      armorType: data.armorType,
+      paidAmount: data.paidAmount,
+    },
+    update: {
+      name: data.name,
+      primeTime: data.primeTime,
+      weaponType: data.weaponType,
+      armorType: data.armorType,
+      paidAmount: data.paidAmount,
+    },
+  });
+}
+
+export async function removeEventParticipant(eventId: number, userId: string) {
+  return prisma.eventParticipant.deleteMany({
+    where: { eventId, userId },
+  });
+}
+
+export async function getEventWithParticipants(eventId: number) {
+  return prisma.event.findUnique({
+    where: { id: eventId },
+    include: { participants: true },
+  });
+}
+
+/** Строки турнирной таблицы: @User1 vs @User2 и т.д. */
+export function buildBracketLines(participants: { userId: string }[]): string[] {
+  const lines: string[] = [];
+  for (let i = 0; i < participants.length - 1; i += 2) {
+    lines.push(`<@${participants[i].userId}> vs <@${participants[i + 1].userId}>`);
+  }
+  if (participants.length % 2 === 1) {
+    lines.push(`<@${participants[participants.length - 1].userId}> — ждёт соперника`);
+  }
+  return lines;
+}
+
+// ─── Сетка турнира (bracketState) ───
+
+export type BracketState = { roundIndex: number; pairIndex: number; rounds: number[][] };
+
+export function initBracketState(participantIds: number[]): BracketState {
+  return { roundIndex: 0, pairIndex: 0, rounds: [[...participantIds]] };
+}
+
+/** Текущая пара участников (по id) или null если турнир завершён */
+export function getCurrentPair(state: BracketState | null): [number, number] | null {
+  if (!state || !state.rounds[state.roundIndex]) return null;
+  const round = state.rounds[state.roundIndex];
+  if (round.length === 1) return null; // чемпион
+  const i = state.pairIndex * 2;
+  if (i + 1 >= round.length) return null;
+  return [round[i], round[i + 1]];
+}
+
+/** Номер боя (1-based) по текущему pairIndex и пройденным раундам */
+export function getFightNumber(state: BracketState | null): number {
+  if (!state) return 0;
+  let fight = 0;
+  for (let r = 0; r < state.roundIndex; r++) {
+    const len = state.rounds[r]?.length ?? 0;
+    fight += Math.floor(len / 2);
+  }
+  fight += state.pairIndex;
+  return fight + 1;
+}
+
+/** После выбора победителя — новый bracketState; если остался 1 — турнир завершён; при нечётном раунде — последний участник получает bye */
+export function advanceBracket(state: BracketState, winnerParticipantId: number): BracketState {
+  const round = state.rounds[state.roundIndex] ?? [];
+  const nextRound = state.rounds[state.roundIndex + 1] ?? [];
+  let newNext = [...nextRound, winnerParticipantId];
+  let pairIndex = state.pairIndex + 1;
+  let roundIndex = state.roundIndex;
+  if (pairIndex * 2 >= round.length) {
+    if (round.length % 2 === 1) {
+      newNext = [...newNext, round[round.length - 1]];
+    }
+    roundIndex++;
+    pairIndex = 0;
+  }
+  const rounds = [...state.rounds];
+  const nextRoundIndex = state.roundIndex + 1;
+  if (nextRoundIndex >= rounds.length) rounds.push(newNext);
+  else rounds[nextRoundIndex] = newNext;
+  return { roundIndex, pairIndex, rounds };
+}
+
+const ARENA_MIN_PARTICIPANTS_FOR_BRACKET = 6;
+
+/** Комиссия организатора от призового фонда (10%). Учитывается в объявлениях и смете. */
+export const ARENA_COMMISSION_RATE = 0.1;
+
+export function arenaPrizeBreakdown(totalPool: number): { commission: number; toPrizes: number } {
+  const commission = Math.floor(totalPool * ARENA_COMMISSION_RATE);
+  return { commission, toPrizes: totalPool - commission };
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  scheduled: 'Набор участников',
+  active: 'Идёт',
+  completed: 'Завершено',
+  cancelled: 'Отменено',
+};
+
+/** Эмбед для ветки админки (раздел 5): название, формат, дата, место, пары, призовой фонд, статус */
+export function buildAdminManagementEmbed(event: {
+  id: number;
+  title: string;
+  eventType: string;
+  scheduledAt: Date;
+  entryFee: number | null;
+  prizePoolBonus: number;
+  participants: { userId: string }[];
+  status: string;
+  place?: string | null;
+  totalExpenses?: number;
+}) {
+  const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType, emoji: '🥊' };
+  const bracketLines = buildBracketLines(event.participants);
+  const numberedBracket =
+    bracketLines.length > 0
+      ? bracketLines.map((l, i) => `${i + 1}. ${l}`).join('\n')
+      : '_Пока нет пар_';
+  const prizeFromFees = event.participants.length * (event.entryFee ?? 0);
+  const totalPool = prizeFromFees + (event.prizePoolBonus ?? 0);
+  const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
+  const statusLabel = STATUS_LABELS[event.status] ?? event.status;
+
+  let desc =
+    `**Формат турнира:** ${meta.label}\n\n` +
+    `**Дата и время события:** <t:${Math.floor(event.scheduledAt.getTime() / 1000)}:F>\n` +
+    `**Когда бой:** <t:${Math.floor(event.scheduledAt.getTime() / 1000)}:R>\n\n`;
+  if (event.place?.trim()) desc += `**Место события:** ${event.place.trim()}\n\n`;
+  desc += `**Турнирная таблица (рейтинг бойцов):**\n${numberedBracket}\n\n`;
+  desc += `**Призовой фонд (всего):** ${totalPool} септимов\n`;
+  desc += `**Комиссия 10% (в смету):** ${commission} септимов\n`;
+  desc += `**На призы:** ${toPrizes} септимов\n`;
+  if ((event.totalExpenses ?? 0) > 0) desc += `**Расходы по мероприятию:** ${event.totalExpenses} септимов\n`;
+  desc += `**Статус:** ${statusLabel}`;
+
+  const embed = new EmbedBuilder()
+    .setTitle(`Управление мероприятием — ${event.title}`)
+    .setDescription(desc)
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setTimestamp();
+
+  return embed;
+}
+
+/** Кнопки управления (в приватной ветке): два ряда */
+export function buildAdminManagementButtons(eventId: number, status: string) {
+  const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`arena:adminEditList:${eventId}`)
+      .setLabel('Изменить список участников')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`arena:adminAddPrize:${eventId}`)
+      .setLabel('Добавить к выигрышу')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(`arena:adminStart:${eventId}`)
+      .setLabel('Начать событие')
+      .setStyle(ButtonStyle.Success),
+  );
+  const row2 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`arena:adminEquipment:${eventId}`)
+      .setLabel('Глянуть снаряжение')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`arena:adminComplete:${eventId}`)
+      .setLabel('Завершить событие')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId(`arena:adminAddExpense:${eventId}`)
+      .setLabel('Добавить расход')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`arena:adminSettle:${eventId}`)
+      .setLabel('Сформировать итог')
+      .setStyle(ButtonStyle.Secondary),
+  );
+  return [row1, row2];
+}
+
+type ParticipantForBracket = { id: number; userId: string; name: string | null };
+
+/** Эмбед «Бой №N» в админ-канале */
+export function buildAdminActiveFightEmbed(
+  eventTitle: string,
+  fightNumber: number,
+  p1: ParticipantForBracket,
+  p2: ParticipantForBracket,
+) {
+  const label1 = p1.name?.trim() || `<@${p1.userId}>`;
+  const label2 = p2.name?.trim() || `<@${p2.userId}>`;
+  return new EmbedBuilder()
+    .setTitle(`Бой №${fightNumber}`)
+    .setDescription(`**${eventTitle}**\n\n${label1} vs ${label2}\n\nВыберите победителя:`)
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setTimestamp();
+}
+
+/** Кнопки выбора победителя: [Победитель: A] [Победитель: B] */
+export function buildAdminActiveFightButtons(
+  eventId: number,
+  p1: ParticipantForBracket,
+  p2: ParticipantForBracket,
+) {
+  const label1 = (p1.name?.trim() || 'Игрок 1').slice(0, 80);
+  const label2 = (p2.name?.trim() || 'Игрок 2').slice(0, 80);
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`arena:adminWinner:${eventId}:${p1.id}`)
+      .setLabel(`Победитель: ${label1}`)
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`arena:adminWinner:${eventId}:${p2.id}`)
+      .setLabel(`Победитель: ${label2}`)
+      .setStyle(ButtonStyle.Success),
+  );
+}
+
+/** Эмбед «Турнир завершён» */
+export function buildAdminTournamentCompleteEmbed(eventTitle: string, winner: ParticipantForBracket) {
+  const label = winner.name?.trim() || `<@${winner.userId}>`;
+  return new EmbedBuilder()
+    .setTitle('Турнир завершён')
+    .setDescription(`**${eventTitle}**\n\n🏆 Победитель: ${label}`)
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setTimestamp();
+}
+
+/** Отправить в канал арены сообщение «Бой №N. Победитель: @user» */
+export async function postFightResultToArena(
+  client: Client,
+  serverId: string,
+  eventTitle: string,
+  fightNumber: number,
+  winnerUserId: string,
+): Promise<void> {
+  const config = await getServerConfig(serverId);
+  const arenaChannelId = (config as { arenaChannelId?: string | null })?.arenaChannelId ?? null;
+  if (!arenaChannelId) return;
+  const channel = await client.channels.fetch(arenaChannelId).catch(() => null) as TextChannel | null;
+  if (!channel?.isTextBased()) return;
+  const embed = new EmbedBuilder()
+    .setTitle(`Бой №${fightNumber}`)
+    .setDescription(`**${eventTitle}**\n\nПобедитель: <@${winnerUserId}>`)
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setTimestamp();
+  await channel.send({ embeds: [embed] }).catch(() => {});
+}
+
+/** URL изображения для эмбеда «Ставки на бой» */
+const ARENA_BET_EMBED_IMAGE =
+  'https://cdn.discordapp.com/attachments/1471462038998880430/1471484722386305176/6ad73f0fc91fc2f2.png';
+
+/** Эмбед + селект «Поставить на бойца» для канала тикетов */
+export function buildArenaBetSelectPayload(
+  eventId: number,
+  eventTitle: string,
+  participants: { id: number; userId: string; name: string | null }[],
+) {
+  const embed = new EmbedBuilder()
+    .setTitle('Ставки на турнир')
+    .setDescription(`**${eventTitle}**\n\nВыберите бойца, на которого ставите. Выигрыш 1:1 (при победе бойца получите удвоенную сумму).`)
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setImage(ARENA_BET_EMBED_IMAGE)
+    .setTimestamp();
+  const options = participants.slice(0, 25).map((p) => ({
+    label: (p.name?.trim() || `Участник`).slice(0, 100),
+    value: String(p.id),
+    description: `<@${p.userId}>`.slice(0, 100),
+  }));
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(`arena:betSelect:${eventId}`)
+    .setPlaceholder('Выберите бойца...')
+    .addOptions(options.length ? options : [{ label: '—', value: '0' }]);
+  const row = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
+  return { embeds: [embed], components: [row] };
+}
+
+/** Отправить в канал выдачи лог выплат по ставкам на бой; при указании eventId — дублировать в ветку мероприятия */
+export async function sendPayoutLogToAccounting(
+  client: Client,
+  serverId: string,
+  payouts: { userId: string; amount: number }[],
+  eventId?: number,
+): Promise<void> {
+  if (payouts.length === 0) return;
+
+  const total = payouts.reduce((s, p) => s + p.amount, 0);
+  const lines = payouts.map((p) => `<@${p.userId}> — к выплате **${p.amount}**`);
+  const embed = new EmbedBuilder()
+    .setTitle('Список победителей ставок')
+    .setDescription(lines.join('\n') + `\n\n**Общая сумма выплат: ${total}**`)
+    .setColor(UI_CONFIG.COLORS.PRIMARY)
+    .setTimestamp();
+
+  if (eventId) {
+    const event = await prisma.event.findUnique({ where: { id: eventId }, select: { adminThreadId: true } });
+    if (event?.adminThreadId) {
+      const thread = await client.channels.fetch(event.adminThreadId).catch(() => null);
+      if (thread?.isTextBased()) await thread.send({ embeds: [embed] }).catch(() => {});
+    }
+  }
+
+  const config = await getServerConfig(serverId);
+  const accountingChannelId = (config as { accountingChannelId?: string | null })?.accountingChannelId ?? null;
+  if (!accountingChannelId) return;
+  const channel = await client.channels.fetch(accountingChannelId).catch(() => null) as TextChannel | null;
+  if (channel?.isTextBased()) await channel.send({ embeds: [embed] }).catch(() => {});
+}
+
+/** Сформировать эмбед сметы по мероприятию (выдача: Excel, расходы, заработано, список выплат по ставкам) */
+export function buildSettlementEmbed(ev: {
+  id: number;
+  title: string;
+  completedAt: Date | null;
+  participants: { id: number; userId: string; name: string | null }[];
+  entryFee: number | null;
+  prizePoolBonus: number;
+  totalExpenses?: number | null;
+  bracketState?: unknown;
+  paidBets?: { userId: string; amount: number; payout: number }[];
+}) {
+  const entrySum = ev.participants.length * (ev.entryFee ?? 0);
+  const bonus = ev.prizePoolBonus ?? 0;
+  const totalPool = entrySum + bonus;
+  const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
+  const expenses = ev.totalExpenses ?? 0;
+  const earned = commission - expenses;
+
+  let championLabel = '—';
+  const state = ev.bracketState as BracketState | null;
+  if (state?.rounds?.length) {
+    const lastRound = state.rounds[state.rounds.length - 1];
+    if (lastRound?.length === 1) {
+      const champParticipant = ev.participants.find((p) => p.id === lastRound[0]);
+      if (champParticipant) {
+        championLabel = champParticipant.name?.trim()
+          ? `${champParticipant.name} (<@${champParticipant.userId}>)`
+          : `<@${champParticipant.userId}>`;
+      }
+    }
+  }
+
+  let desc =
+    `**Дата проведения:** ${ev.completedAt ? `<t:${Math.floor(ev.completedAt.getTime() / 1000)}:F>` : '—'}\n` +
+    `**Участников:** ${ev.participants.length}\n` +
+    `**🥇 Победитель (1 место):** ${championLabel}\n\n` +
+    `**Сумма взносов:** ${entrySum} септимов\n` +
+    `**Доп. поступления (к выигрышу):** ${bonus} септимов\n` +
+    `**Призовой фонд (всего):** ${totalPool} септимов\n` +
+    `**Комиссия организатора 10%:** ${commission} септимов\n` +
+    `**На призы:** ${toPrizes} септимов\n` +
+    `**💸 Расходы по мероприятию:** ${expenses} септимов\n\n` +
+    `**💰 Заработано (комиссия − расходы):** ${earned} септимов\n` +
+    `_Выплаты по ставкам на бойцов — с кошельков проигравших, не из призового фонда._`;
+
+  const paidBets = ev.paidBets ?? [];
+  if (paidBets.length > 0) {
+    const totalPayout = paidBets.reduce((s, b) => s + b.payout, 0);
+    const lines = paidBets.map((b) => `<@${b.userId}> — **${b.payout}** септимов (ставка ${b.amount})`);
+    desc += `\n\n**📋 Список к выплате по ставкам (${totalPayout} септимов):**\n${lines.join('\n')}`;
+  } else {
+    desc += `\n\n**📋 Список к выплате по ставкам:** _нет выигравших_`;
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle(`Итоги мероприятия — ${ev.title}`)
+    .setDescription(desc)
+    .setColor(UI_CONFIG.COLORS.PRIMARY)
+    .setTimestamp();
+
+  return embed;
+}
+
+/** Отправить смету в канал выдачи, отметить settlementSent. Возвращает true, если смета отправлена; false, если уже была отправлена или канал не настроен. */
+export async function runSettlementForEvent(client: Client, eventId: number): Promise<boolean> {
+  const ev = await prisma.event.findUnique({
+    where: { id: eventId },
+    include: { participants: true },
+  });
+  if (!ev || ev.settlementSent) return false;
+
+  const bets = await prisma.eventBet.findMany({
+    where: { eventId, paid: true },
+  });
+
+  const paidBets = bets.map((b) => ({
+    userId: b.userId,
+    amount: b.amount,
+    payout: b.amount * 2,
+  }));
+
+  const config = await getServerConfig(ev.serverId);
+  const accountingChannelId = (config as { accountingChannelId?: string | null })?.accountingChannelId ?? null;
+  if (!accountingChannelId) return false;
+  const ch = await client.channels.fetch(accountingChannelId).catch(() => null) as TextChannel | null;
+  if (!ch?.isTextBased()) return false;
+  const totalPool = ev.participants.length * (ev.entryFee ?? 0) + (ev.prizePoolBonus ?? 0);
+  const { commission } = arenaPrizeBreakdown(totalPool);
+  await creditAdminBusinessBalance(ev.serverId, commission);
+
+  const embed = buildSettlementEmbed({
+    id: ev.id,
+    title: ev.title,
+    completedAt: ev.completedAt,
+    participants: ev.participants,
+    entryFee: ev.entryFee,
+    prizePoolBonus: ev.prizePoolBonus ?? 0,
+    totalExpenses: ev.totalExpenses,
+    bracketState: ev.bracketState,
+    paidBets,
+  });
+
+  const { appendEventToDailyFile } = await import('./excelExport');
+  appendEventToDailyFile(ev.serverId, {
+    id: ev.id,
+    title: ev.title,
+    eventType: ev.eventType,
+    completedAt: ev.completedAt,
+    participants: ev.participants.map((p) => ({
+      userId: p.userId,
+      name: p.name,
+      armorType: p.armorType,
+      weaponType: p.weaponType,
+      primeTime: p.primeTime,
+      paidAmount: p.paidAmount ?? 0,
+    })),
+    entryFee: ev.entryFee,
+    totalPool,
+    totalExpenses: ev.totalExpenses,
+  });
+
+  const exportRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`arena:adminExportExcel:${eventId}`)
+      .setLabel('Выгрузка в Excel')
+      .setStyle(ButtonStyle.Secondary),
+  );
+
+  await ch.send({ embeds: [embed], components: [exportRow] }).catch(() => {});
+  await prisma.event.update({
+    where: { id: eventId },
+    data: { settlementSent: true },
+  });
+  return true;
+}
+
+/** Отправить в ветку мероприятия пост «Событие начато» (как в арене) для фиксации */
+export async function postEventStartedToAdminThread(
+  client: Client,
+  eventId: number,
+  embed: EmbedBuilder,
+): Promise<void> {
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: { adminThreadId: true } });
+  if (!event?.adminThreadId) return;
+  const thread = await client.channels.fetch(event.adminThreadId).catch(() => null);
+  if (!thread?.isTextBased()) return;
+  await thread.send({
+    content: '**Событие начато.** Пост в канал арены отправлен. Фиксация:',
+    embeds: [embed],
+  }).catch(() => {});
+}
+
+/** Уведомить о записи участника: в ветку мероприятия (если есть), иначе в админ-канал */
+export async function sendAdminSignUpNotification(
+  client: Client,
+  serverId: string,
+  eventId: number,
+  eventTitle: string,
+  userId: string,
+  participantName: string | null,
+): Promise<void> {
+  const who = participantName?.trim() ? `${participantName} (<@${userId}>)` : `<@${userId}>`;
+  const embed = new EmbedBuilder()
+    .setTitle('Запись на событие')
+    .setDescription(`Пользователь **${who}** записался на событие **«${eventTitle}»** (#${eventId}).`)
+    .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
+    .setTimestamp();
+
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: { adminThreadId: true } });
+  if (event?.adminThreadId) {
+    const thread = await client.channels.fetch(event.adminThreadId).catch(() => null);
+    if (thread?.isTextBased()) await thread.send({ embeds: [embed] }).catch(() => {});
+    return;
+  }
+  const config = await getServerConfig(serverId);
+  const adminChannelId = (config as { adminChannelId?: string | null })?.adminChannelId ?? null;
+  if (!adminChannelId) return;
+  const channel = await client.channels.fetch(adminChannelId).catch(() => null) as TextChannel | null;
+  if (channel?.isTextBased()) await channel.send({ embeds: [embed] }).catch(() => {});
+}
+
+/** Отправить/обновить сообщение управления в канал админа. Ветка создаётся только при создании мероприятия (allowCreateThread), не при записи участников. */
+export async function sendOrUpdateAdminManagement(
+  client: Client,
+  eventId: number,
+  options?: { allowCreateThread?: boolean },
+): Promise<void> {
+  const event = await getEventWithParticipants(eventId);
+  if (!event) return;
+
+  const allowCreateThread = options?.allowCreateThread !== false;
+
+  const config = await getServerConfig(event.serverId);
+  const adminChannelId = (config as { adminChannelId?: string | null })?.adminChannelId ?? null;
+  if (!adminChannelId) return;
+
+  const channel = await client.channels.fetch(adminChannelId).catch(() => null) as TextChannel | null;
+  if (!channel?.isTextBased()) return;
+
+  let embed: EmbedBuilder;
+  let components: ActionRowBuilder<ButtonBuilder>[];
+
+  if (event.status === 'active' && event.bracketState && typeof event.bracketState === 'object') {
+    const state = event.bracketState as BracketState;
+    const round = state.rounds[state.roundIndex];
+    const championId = round?.length === 1 ? round[0] : null;
+    if (championId != null) {
+      const winner = event.participants.find((p) => p.id === championId);
+      embed = winner
+        ? buildAdminTournamentCompleteEmbed(event.title, winner)
+        : new EmbedBuilder().setTitle('Турнир завершён').setColor(UI_CONFIG.COLORS.EVENT_FIGHT);
+      components = [];
+    } else {
+      const pair = getCurrentPair(state);
+      if (!pair) {
+        embed = buildAdminManagementEmbed(event);
+        components = buildAdminManagementButtons(eventId, event.status);
+      } else {
+        const [id1, id2] = pair;
+        const p1 = event.participants.find((p) => p.id === id1);
+        const p2 = event.participants.find((p) => p.id === id2);
+        if (!p1 || !p2) {
+          embed = buildAdminManagementEmbed(event);
+          components = buildAdminManagementButtons(eventId, event.status);
+        } else {
+          const fightNumber = getFightNumber(state);
+          embed = buildAdminActiveFightEmbed(event.title, fightNumber, p1, p2);
+          components = [buildAdminActiveFightButtons(eventId, p1, p2)];
+        }
+      }
+    }
+  } else {
+    embed = buildAdminManagementEmbed(event);
+    components = buildAdminManagementButtons(eventId, event.status);
+  }
+
+  const componentRows = components.filter((r) => r.components.length > 0);
+
+  if (event.adminThreadId && event.adminEmbedMessageId) {
+    const thread = await client.channels.fetch(event.adminThreadId).catch(() => null);
+    if (thread?.isTextBased()) {
+      try {
+        const msg = await thread.messages.fetch(event.adminEmbedMessageId);
+        await msg.edit({ embeds: [embed], components: componentRows });
+      } catch {
+        const sent = await thread.send({ embeds: [embed], components: componentRows });
+        await prisma.event.update({ where: { id: eventId }, data: { adminEmbedMessageId: sent.id } });
+      }
+      return;
+    }
+  }
+
+  if (event.adminEmbedMessageId) {
+    try {
+      const msg = await channel.messages.fetch(event.adminEmbedMessageId);
+      await msg.edit({ embeds: [embed], components: componentRows });
+    } catch {
+      if (!allowCreateThread) return;
+      const pointerEmbed = new EmbedBuilder()
+        .setTitle(`Мероприятие: ${event.title}`)
+        .setDescription('Управление — в ветке ниже.')
+        .setColor(UI_CONFIG.COLORS.EVENT_FIGHT);
+      const mainMsg = await channel.send({ embeds: [pointerEmbed] });
+      let updateData: { adminEmbedMessageId: string; adminThreadId?: string } = { adminEmbedMessageId: mainMsg.id };
+      try {
+        const thread = await mainMsg.startThread({
+          name: `Турнир: ${event.title.slice(0, 100)}`,
+          reason: 'Ветка мероприятия — запись, финансы, итоги',
+        });
+        const managementMsg = await thread.send({ embeds: [embed], components: componentRows });
+        updateData = { adminEmbedMessageId: managementMsg.id, adminThreadId: thread.id };
+      } catch {
+        // Ветки отключены — оставляем сообщение в канале
+        await mainMsg.edit({ embeds: [embed], components: componentRows });
+      }
+      await prisma.event.update({ where: { id: eventId }, data: updateData });
+    }
+  } else if (allowCreateThread) {
+    const pointerEmbed = new EmbedBuilder()
+      .setTitle(`Мероприятие: ${event.title}`)
+      .setDescription('Управление — в ветке ниже.')
+      .setColor(UI_CONFIG.COLORS.EVENT_FIGHT);
+    const mainMsg = await channel.send({ embeds: [pointerEmbed] });
+    let updateData: { adminEmbedMessageId: string; adminThreadId?: string } = { adminEmbedMessageId: mainMsg.id };
+    try {
+      const thread = await mainMsg.startThread({
+        name: `Турнир: ${event.title.slice(0, 100)}`,
+        reason: 'Ветка мероприятия — запись, финансы, итоги',
+      });
+      const managementMsg = await thread.send({ embeds: [embed], components: componentRows });
+      updateData = { adminEmbedMessageId: managementMsg.id, adminThreadId: thread.id };
+    } catch {
+      await mainMsg.edit({ embeds: [embed], components: componentRows });
+    }
+    await prisma.event.update({ where: { id: eventId }, data: updateData });
+  }
+}
+
+/** Хелпер: обновить эмбед управления без создания ветки (при записи/снятии участников) */
+export async function updateAdminManagementOnly(client: Client, eventId: number): Promise<void> {
+  return sendOrUpdateAdminManagement(client, eventId, { allowCreateThread: false });
+}
+
+/** Удалить сообщения мероприятия из админ-канала (родительское «Мероприятие: X» и ветку). */
+export async function deleteAdminEventMessages(
+  client: Client,
+  event: { id: number; serverId: string; adminEmbedMessageId?: string | null; adminThreadId?: string | null },
+): Promise<void> {
+  if (!event.adminThreadId && !event.adminEmbedMessageId) return;
+
+  const config = await getServerConfig(event.serverId);
+  const adminChannelId = (config as { adminChannelId?: string | null })?.adminChannelId ?? null;
+  if (!adminChannelId) return;
+
+  const channel = await client.channels.fetch(adminChannelId).catch(() => null) as TextChannel | null;
+  if (!channel?.isTextBased()) return;
+
+  try {
+    if (event.adminThreadId) {
+      const thread = await client.channels.fetch(event.adminThreadId).catch(() => null);
+      if (thread?.isThread?.()) {
+        const starterMsg = await thread.fetchStarterMessage().catch(() => null);
+        await thread.delete().catch(() => {});
+        if (starterMsg) await starterMsg.delete().catch(() => {});
+      }
+    } else if (event.adminEmbedMessageId) {
+      const msg = await channel.messages.fetch(event.adminEmbedMessageId).catch(() => null);
+      if (msg) await msg.delete().catch(() => {});
+    }
+    await prisma.event.update({
+      where: { id: event.id },
+      data: { adminEmbedMessageId: null, adminThreadId: null },
+    });
+  } catch (err) {
+    console.error('[Events] Failed to delete admin event messages:', err);
+  }
 }
 
 export async function getUpcomingEvents(serverId: string) {
@@ -291,6 +1290,15 @@ export async function getEventById(id: number) {
   return prisma.event.findUnique({ where: { id } });
 }
 
+/** Активное событие арены (status=active) для сервера — для панели ставок в тикетах */
+export async function getActiveArenaEvent(serverId: string) {
+  return prisma.event.findFirst({
+    where: { serverId, status: 'active' },
+    include: { participants: true },
+    orderBy: { updatedAt: 'desc' },
+  });
+}
+
 export async function cancelEvent(id: number) {
   return prisma.event.update({
     where: { id },
@@ -303,6 +1311,112 @@ export async function completeEvent(id: number) {
     where: { id },
     data: { status: 'completed' },
   });
+}
+
+// ─── Discord Scheduled Event (приглашение, не эмбед) ───
+
+type OurEvent = {
+  id: number;
+  serverId: string;
+  title: string;
+  description: string;
+  eventType: string;
+  scheduledAt: Date;
+  discordScheduledEventId?: string | null;
+};
+
+/** Создаёт или возвращает существующее Discord-событие, сохраняет id в БД. */
+async function ensureDiscordScheduledEvent(
+  client: Client,
+  event: OurEvent,
+  voiceChannelId?: string | null,
+): Promise<{ url: string } | null> {
+  try {
+    const guild = await client.guilds.fetch(event.serverId).catch(() => null) as Guild | null;
+    if (!guild) return null;
+
+    const meta = getEventMeta(event.eventType);
+    const name = `${meta.emoji} ${event.title}`.slice(0, 100);
+    const description = (event.description || '').slice(0, 1000);
+    const start = new Date(event.scheduledAt);
+    const end = new Date(start.getTime() + 4 * 60 * 60 * 1000); // +4 часа
+
+    if (event.discordScheduledEventId) {
+      const existing = await guild.scheduledEvents.fetch(event.discordScheduledEventId).catch(() => null);
+      if (existing?.url) return { url: existing.url };
+    }
+
+    let useVoiceChannel: string | null = null;
+    if (voiceChannelId) {
+      const ch = await client.channels.fetch(voiceChannelId).catch(() => null);
+      if (ch?.type === ChannelType.GuildVoice) useVoiceChannel = voiceChannelId;
+    }
+
+    const options = useVoiceChannel
+      ? {
+          name,
+          description: description || undefined,
+          scheduledStartTime: start,
+          scheduledEndTime: end,
+          privacyLevel: GuildScheduledEventPrivacyLevel.GuildOnly,
+          entityType: GuildScheduledEventEntityType.Voice,
+          channel: useVoiceChannel,
+        }
+      : {
+          name,
+          description: description || undefined,
+          scheduledStartTime: start,
+          scheduledEndTime: end,
+          privacyLevel: GuildScheduledEventPrivacyLevel.GuildOnly,
+          entityType: GuildScheduledEventEntityType.External,
+          entityMetadata: { location: 'Крысиная Нора' },
+        };
+
+    const scheduledEvent = await guild.scheduledEvents.create(options);
+    await prisma.event.update({
+      where: { id: event.id },
+      data: { discordScheduledEventId: scheduledEvent.id } as Record<string, unknown>,
+    });
+    return { url: scheduledEvent.url };
+  } catch (err) {
+    console.error('[Events] Failed to create Discord scheduled event:', err);
+    return null;
+  }
+}
+
+/** Кнопки под приглашением (как на скриншоте). */
+function buildEventInviteButtons(eventId: number) {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`event:signUp:${eventId}`)
+      .setLabel('Записаться на бои.')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(`event:unsign:${eventId}`)
+      .setLabel('Отменить заявку на бой. (если создал заявку)')
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/** Отправляет в канал приглашение на мероприятие (ссылка разворачивается в карточку) и кнопки. */
+async function sendEventInviteToChannel(
+  client: Client,
+  channelId: string,
+  event: OurEvent,
+  eventUrl: string,
+): Promise<string | null> {
+  try {
+    const channel = await client.channels.fetch(channelId) as TextChannel | null;
+    if (!channel?.isTextBased()) return null;
+    const msg = await channel.send({
+      content: eventUrl,
+      components: [buildEventInviteButtons(event.id)],
+    });
+    return msg.id;
+  } catch (err) {
+    console.error(`[Events] Failed to send event invite to ${channelId}:`, err);
+    return null;
+  }
 }
 
 // ─── Отправка embed в канал ───
@@ -368,13 +1482,40 @@ async function tick(client: Client) {
       const channelId = await getAnnounceChannel(event.serverId, event.channelId);
       if (!channelId) continue;
 
-      // Первый анонс (сразу после создания или за 24+ часа)
+      // Первый анонс — приглашение Discord (карточка с «Интересно»), не эмбед
       if (!event.announced) {
-        const embed = buildEventAnnouncementEmbed(event);
-        const msgId = await sendToChannel(client, channelId, embed);
+        const config = await getServerConfig(event.serverId);
+        const voiceChannelId = (config as { eventVoiceChannelId?: string | null } | null)?.eventVoiceChannelId ?? null;
+        const invite = await ensureDiscordScheduledEvent(client, event, voiceChannelId);
+        const msgId = invite
+          ? await sendEventInviteToChannel(client, channelId, event, invite.url)
+          : await sendToChannel(client, channelId, buildEventAnnouncementEmbed(event));
         await prisma.event.update({
           where: { id: event.id },
           data: { announced: true, messageId: msgId },
+        });
+      }
+
+      // Напоминание за 1 день в ЛС участникам (для событий с участниками)
+      const reminder1d = (event as { reminder1d?: boolean }).reminder1d;
+      if (!reminder1d && minutesUntil <= 24 * 60 && minutesUntil > 60) {
+        const participants = await getEventParticipants(event.id);
+        const dateStr = formatDate(event.scheduledAt);
+        for (const p of participants) {
+          try {
+            const user = await client.users.fetch(p.userId).catch(() => null);
+            if (user) {
+              await user.send({
+                content: `Напоминание: вы записаны на событие **«${event.title}»**. Оно состоится **через день** (${dateStr}). Не пропустите!`,
+              }).catch(() => {});
+            }
+          } catch {
+            // ЛС закрыты или пользователь не найден
+          }
+        }
+        await prisma.event.update({
+          where: { id: event.id },
+          data: { reminder1d: true },
         });
       }
 
@@ -412,9 +1553,42 @@ async function tick(client: Client) {
       if (event.status === 'active' && minutesUntil <= -240) {
         await prisma.event.update({
           where: { id: event.id },
-          data: { status: 'completed' },
+          data: { status: 'completed', completedAt: new Date() },
+          include: { participants: true },
         });
+        await deleteArenaBetMessage(client, event.id);
+        await runSettlementForEvent(client, event.id);
       }
+    }
+
+    // Удаление веток мероприятий: через 3 дня после завершения (ветка и кнопки доступны всё это время)
+    const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
+    const toDeleteAdmin = await prisma.event.findMany({
+      where: {
+        status: 'completed',
+        completedAt: { not: null, lte: threeDaysAgo },
+        OR: [
+          { adminThreadId: { not: null } },
+          { adminEmbedMessageId: { not: null } },
+        ],
+      },
+    });
+    for (const ev of toDeleteAdmin) {
+      await deleteAdminEventMessages(client, ev);
+    }
+
+    // Смета в выдача: через 4 дня после завершения мероприятия
+    const fourDaysAgo = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000);
+    const toSettle = await prisma.event.findMany({
+      where: {
+        status: 'completed',
+        settlementSent: false,
+        completedAt: { not: null, lte: fourDaysAgo },
+      },
+      include: { participants: true },
+    });
+    for (const ev of toSettle) {
+      await runSettlementForEvent(client, ev.id);
     }
   } catch (err) {
     console.error('[Events] Scheduler tick error:', err);
@@ -452,8 +1626,12 @@ export async function forceAnnounceEvent(
   const channelId = await getAnnounceChannel(event.serverId, event.channelId);
   if (!channelId) return false;
 
-  const embed = buildEventAnnouncementEmbed(event);
-  const msgId = await sendToChannel(client, channelId, embed);
+  const config = await getServerConfig(event.serverId);
+  const voiceChannelId = (config as { eventVoiceChannelId?: string | null } | null)?.eventVoiceChannelId ?? null;
+  const invite = await ensureDiscordScheduledEvent(client, event, voiceChannelId);
+  const msgId = invite
+    ? await sendEventInviteToChannel(client, channelId, event, invite.url)
+    : await sendToChannel(client, channelId, buildEventAnnouncementEmbed(event));
   await prisma.event.update({
     where: { id: event.id },
     data: { announced: true, messageId: msgId },

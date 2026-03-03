@@ -20,6 +20,7 @@ export const UI_CONFIG = {
     DUEL: 0xe74c3c,          // красный
     TUG: 0x2ecc71,           // зелёный
     INTERVENTION: 0x3498db,  // синий
+    POKER: 0x1a5276,         // тёмно-синий (покер 2 vs 3 кости)
 
     // Мероприятия
     EVENT_FIGHT: 0xe74c3c,
@@ -62,6 +63,7 @@ export const UI_CONFIG = {
     DUEL: '⚔️',
     TUG: '🪢',
     INTERVENTION: '🃏',
+    POKER: '🎰',
     TABLE: '🪑',
 
     // Навигация

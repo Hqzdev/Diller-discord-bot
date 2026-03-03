@@ -1,7 +1,7 @@
 import Redis from 'ioredis';
 import { ENV } from '../config/env';
 
-export const redis = new Redis(ENV.REDIS_URL);
+export const redis = new Redis(ENV.REDIS_URL, { lazyConnect: true });
 
 let lastErrorLog = 0;
 redis.on('error', (err) => {

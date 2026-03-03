@@ -18,25 +18,25 @@ interface GameInfo {
   color: number;
   rules: string;
   payouts: string;
+  imageUrl?: string;
 }
 
 const GAMES: GameInfo[] = [
   {
     key: 'dice',
-    label: 'Кости (Cee-lo)',
+    label: 'Кости с риском (Cee-lo)',
     emoji: '🎲',
     color: UI_CONFIG.COLORS.DICE,
+    imageUrl: 'https://cdn.discordapp.com/attachments/1471462038998880430/1474298267264094300/dice.jpg',
     rules:
-      'Бросьте 3 кубика (3d6). Результат определяется комбинацией.\n' +
-      'Если нет комбинации - переброс (до 2 раз).\n' +
-      'При наличии пары - ваш «очко» сравнивается с броском бота.',
+      'Бросок трёх кубиков. Комбинации дают мгновенный выигрыш, проигрыш или шанс перебросить.\n' +
+      'Ставь септимы — бот кидает 3d6. Пара + очко — твоё очко сравнивается с броском «крысёныша».',
     payouts:
-      '`4-5-6` - мгновенный выигрыш **x2**\n' +
-      '`Три одинаковых` - мгновенный выигрыш **x3**\n' +
-      '`Пара + 6` - выигрыш **x1.5**\n' +
-      '`1-2-3` - мгновенный проигрыш\n' +
-      '`Пара + очко` - сравнение с ботом, победа **x2**\n' +
-      '`Без комбинации` - переброс (до 2 раз, затем возврат)',
+      '`4-5-6` — выигрыш **x2**\n' +
+      '`Три одинаковых` — выигрыш **x3**\n' +
+      '`Пара + 6` — выигрыш **x1.5**\n' +
+      '`Пара + очко` — сравнение с ботом, победа **x2**\n' +
+      '`Без комбинации` — переброс (до 2 раз, затем возврат)',
   },
   {
     key: 'blind',
@@ -44,31 +44,22 @@ const GAMES: GameInfo[] = [
     emoji: '🃏',
     color: UI_CONFIG.COLORS.BLIND,
     rules:
-      'Упрощённый покер на блефе.\n' +
-      'Каждый игрок получает 1 скрытую карту (2–A).\n' +
-      'Круг ставок: Чек / Колл / Рейз / Пас.\n' +
-      'Если кто-то рейзит - остальные должны уравнять, поднять или спасовать.\n' +
-      'После круга - вскрытие. У кого карта старше, тот забирает банк.',
+      'Игра на блефе. Упрощённый покер без обмена — карты не показывают до вскрытия.\n' +
+      'Бот раздаёт каждому по 1 карте рубашкой вверх (2–A). Круг ставок: Чек / Колл / Рейз / Пас. После круга — вскрытие. У кого номинал выше — забирает банк.',
     payouts:
-      '**Победитель** забирает весь банк (ставки всех игроков)\n' +
-      'Выплата = банк × RTP × VIP-множитель\n' +
-      'Минимум 2 игрока для начала',
+      '**Победитель** забирает весь банк септимов (ставки всех игроков).\n' +
+      'Выплата с учётом RTP и VIP. Минимум 2 игрока.',
   },
   {
     key: 'duel',
-    label: 'Дуэль',
+    label: 'Гвинт: Дуэль',
     emoji: '⚔️',
     color: UI_CONFIG.COLORS.DUEL,
     rules:
-      'Карточный поединок 1 на 1.\n' +
-      'У каждого - колода из 10 карт (1–10).\n' +
-      '3 раунда: оба тянут по 1 карте, у кого больше - получает очко.\n' +
-      'Карта сбрасывается после использования.\n' +
-      'Проигравший платит ставку победителю.',
+      'Упрощённая дуэль: вытяни карту сильнее. У каждого колода из 10 карт (1–10).\n' +
+      '3 раунда: оба тянут по 1 карте, кто больше — получает очко. Карта сбрасывается. Проигравший платит ставку.',
     payouts:
-      '**Победитель** забирает банк (ставка × 2) с учётом RTP\n' +
-      '**Ничья** - ставки возвращаются обоим\n' +
-      'Ставка списывается с обоих игроков до начала',
+      '**Победитель** забирает банк (ставка × 2). **Ничья** — ставки возвращаются. Ставка списывается с обоих до начала.',
   },
   {
     key: 'tug',
@@ -76,21 +67,10 @@ const GAMES: GameInfo[] = [
     emoji: '🪢',
     color: UI_CONFIG.COLORS.TUG,
     rules:
-      'Бот имеет 100 HP. Вы бросаете 2d6 и наносите урон.\n' +
-      'После каждого броска - «Кинуть ещё» или «Стоп» (забрать).\n' +
-      'Если убьёте бота (0 HP) - бонус x3!\n' +
-      'Если остановились, набрав ≥50% урона - частичный выигрыш.\n' +
-      'Если остановились слишком рано (<50% урона) - ставка потеряна.',
+      'Игрок против «крысёныша». У него 100 HP. Ставь септимы, кидаешь 2d6 — урон по сумме. После броска: «Кинуть ещё» или «Стоп» (забрать). Добьёшь до 0 HP — x3 ставки; слишком рано остановился — ставка в Флягу.',
     payouts:
-      '**Множители урона (от суммы 2d6):**\n' +
-      '`Сумма 7` - урон × **1**\n' +
-      '`Сумма 2–6` - урон × **0.5**\n' +
-      '`Сумма 8–12` - урон × **1.5**\n' +
-      '`Дубль` - крит × **2**\n\n' +
-      '**Выплаты:**\n' +
-      '`Бот убит (0 HP)` - ставка × **3**\n' +
-      '`Стоп при ≥50% урона` - ставка × **(1 + % урона)**\n' +
-      '`Стоп при <50% урона` - **проигрыш**',
+      '**Урон:** 7 → x1 | 2–6 → x0.5 | 8–12 → x1.5 | Дубль → x2\n' +
+      '**Выплаты:** 0 HP у бота → **x3** | Стоп при ≥50% урона → **(1 + % урона)** | <50% → проигрыш',
   },
   {
     key: 'intervention',
@@ -98,17 +78,22 @@ const GAMES: GameInfo[] = [
     emoji: '🃏',
     color: UI_CONFIG.COLORS.INTERVENTION,
     rules:
-      'Цель - набрать ровно 21.5 (или как можно ближе к 21).\n' +
-      'Колода: 6, 7, 8, 9, J, Q, K, A.\n' +
-      'Карты 6–9 = номинал. J, Q, K = **+0.5**.\n' +
-      'Туз = **1** или **11** (выбираете сами).\n' +
-      'Кнопки «Ещё» (взять карту) или «Хватит» (остановиться).',
+      'Карточная игра на жадность. Цель — ровно 21.5. Колода: 6, 7, 8, 9, J, Q, K, A. 6–9 = номинал, J/Q/K = +0.5, Туз = 1 или 11 (на выбор). «Ещё» — взять карту, «Хватит» — остановиться.',
     payouts:
-      '`Ровно 21.5` - выигрыш × **5**\n' +
-      '`Ровно 21` - выигрыш × **2**\n' +
-      '`17–20.5` - выигрыш × **1.5**\n' +
-      '`Меньше 17` - **проигрыш**\n' +
-      '`Больше 21.5` - **перебор, проигрыш**',
+      '`Ровно 21.5` — **x5**\n' +
+      '`Ровно 21` — **x2**\n' +
+      '`17–20.5` — **x1.5**\n' +
+      '`Меньше 17` или `>21.5` — проигрыш',
+  },
+  {
+    key: 'poker',
+    label: 'Покер (2 vs 3 кости)',
+    emoji: '🎰',
+    color: UI_CONFIG.COLORS.POKER,
+    rules:
+      'Сначала кидаете вы — 2 кубика. Потом дилер — 3 кубика. У кого сумма больше, тот выиграл. Равная сумма — ничья, ставка возвращается.',
+    payouts:
+      '**Победа** — ставка × 2 (с учётом комиссии и VIP). **Ничья** — возврат ставки. **Проигрыш** — ставка уходит дилеру.',
   },
 ];
 
@@ -119,7 +104,7 @@ export async function handleStats(interaction: ChatInputCommandInteraction) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Только на сервере.`, flags: MessageFlags.Ephemeral });
   }
 
-  const embed = buildOverviewEmbed(interaction.guild.id, interaction.user.id);
+  const embed = await buildOverviewEmbed(interaction.guild.id, interaction.user.id);
   const row = buildGameSelect();
 
   return interaction.reply({
@@ -134,17 +119,19 @@ export async function handleStats(interaction: ChatInputCommandInteraction) {
 export async function handleStatsSelect(interaction: StringSelectMenuInteraction) {
   if (!interaction.guild) return;
 
+  await interaction.deferUpdate();
+
   const gameKey = interaction.values[0];
 
   if (gameKey === 'overview') {
     const embed = await buildOverviewEmbed(interaction.guild.id, interaction.user.id);
     const row = buildGameSelect('overview');
-    return interaction.update({ embeds: [embed], components: [row] });
+    return interaction.editReply({ embeds: [embed], components: [row] });
   }
 
   const game = GAMES.find(g => g.key === gameKey);
   if (!game) {
-    return interaction.update({ content: `${UI_CONFIG.EMOJI.ERROR} Игра не найдена.`, embeds: [], components: [] });
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Игра не найдена.`, embeds: [], components: [] });
   }
 
   const serverId = interaction.guild.id;
@@ -158,6 +145,7 @@ export async function handleStatsSelect(interaction: StringSelectMenuInteraction
   const embed = new EmbedBuilder()
     .setTitle(`${game.emoji} ${game.label}`)
     .setColor(game.color)
+    .setImage(game.imageUrl ?? null)
     .addFields(
       {
         name: `${UI_CONFIG.EMOJI.RULES} Правила`,
@@ -180,10 +168,10 @@ export async function handleStatsSelect(interaction: StringSelectMenuInteraction
         inline: true,
       },
     )
-    .setFooter({ text: 'Выберите другую игру в меню ниже' });
+    .setFooter({ text: 'Другая игра — в меню ниже' });
 
   const row = buildGameSelect(gameKey);
-  return interaction.update({ embeds: [embed], components: [row] });
+  return interaction.editReply({ embeds: [embed], components: [row] });
 }
 
 // ─── Общий обзор ───
@@ -205,19 +193,35 @@ async function buildOverviewEmbed(serverId: string, userId: string): Promise<Emb
   });
 
   return new EmbedBuilder()
-    .setTitle(`${UI_CONFIG.EMOJI.STATS} Статистика и правила игр`)
+    .setTitle('🐀 Крысиная Нора — правила и статистика')
     .setDescription(
-      'Выберите игру в меню ниже, чтобы увидеть подробные правила, множители и статистику.\n\n' +
-        `**${UI_CONFIG.EMOJI.CHART} Ваш обзор по всем играм:**\n\n` +
+      'Выбери игру в меню — правила, множители и твоя статистика.\n\n' +
+        `**${UI_CONFIG.EMOJI.CHART} Обзор по всем играм:**\n\n` +
         lines.join('\n\n'),
     )
-    .setColor(UI_CONFIG.COLORS.PRIMARY)
-    .setFooter({ text: 'Выберите игру в меню ниже' });
+    .setColor(0x5D100A)
+    .setFooter({ text: 'Фартуна любит смелых' });
+}
+
+// ─── Эмбед «Правила игр» для канала (без статистики пользователя) ───
+
+export function buildRulesOverviewEmbedForChannel(): EmbedBuilder {
+  const lines = GAMES.map(
+    (g) => `${g.emoji} **${g.label}** — правила и выплаты в меню ниже`,
+  );
+  return new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.RULES} Правила игр`)
+    .setDescription(
+      'Тот же контент, что и в команде `/stats`. Выберите игру в меню ниже — откроются **правила**, выплаты и ваша статистика по этой игре.\n\n' +
+        lines.join('\n'),
+    )
+    .setColor(0x5D100A)
+    .setFooter({ text: 'Другая игра — выберите в меню' });
 }
 
 // ─── Select menu ───
 
-function buildGameSelect(currentValue?: string) {
+export function buildGameSelect(currentValue?: string) {
   const options = [
     {
       label: 'Общий обзор',
@@ -264,7 +268,7 @@ async function getGameStats(
   const where: any = { serverId, gameType };
   if (userId) where.userId = userId;
 
-  const [aggregates, winAgg, records] = await Promise.all([
+  const [aggregates, winCount, loseCount] = await Promise.all([
     prisma.betLog.aggregate({
       where,
       _count: true,
@@ -275,12 +279,12 @@ async function getGameStats(
     prisma.betLog.count({ where: { ...where, outcome: 'lose' } }),
   ]);
 
-  const drawCount = (aggregates._count ?? 0) - winAgg - records;
+  const drawCount = (aggregates._count ?? 0) - winCount - loseCount;
 
   return {
     total: aggregates._count ?? 0,
-    wins: winAgg,
-    losses: records,
+    wins: loseCount,
+    losses: winCount,
     draws: Math.max(0, drawCount),
     totalBet: aggregates._sum?.betAmount ?? 0,
     totalWon: aggregates._sum?.payoutAmount ?? 0,

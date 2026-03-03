@@ -150,6 +150,7 @@ async function sendBigWinAnnouncement(options: {
     blind: 'Слепая ставка',
     duel: 'Дуэль',
     tug: 'Перетягивание каната',
+    poker: 'Покер (2 vs 3 кости)',
   };
 
   const embed = new EmbedBuilder()

@@ -6,27 +6,33 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "dev": "nodemon --watch src --ext ts --exec ts-node src/index.ts",
-    "lint": "eslint \"src/**/*.{ts,tsx}\" --max-warnings=0",
-    "deploy:commands": "ts-node src/scripts/deployCommands.ts"
+    "dev": "nodemon --watch src --ext ts --exec \"tsx src/index.ts\"",
+    "dev:fast": "npm run build && concurrently \"tsc --watch\" \"nodemon --watch dist --ext js --exec 'node dist/index.js'\"",
+    "deploy": "tsx src/scripts/deployCommands.ts",
+    "deploy:commands": "tsx src/scripts/deployCommands.ts",
+    "lint": "eslint \"src/**/*.{ts,tsx}\" --max-warnings=0"
   },
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "discord.js": "^14.16.3",
     "@discordjs/rest": "^2.3.0",
-    "discord-api-types": "^0.37.83",
-    "dotenv": "^16.4.5",
     "@prisma/client": "^6.1.0",
-    "ioredis": "^5.4.1"
+    "discord-api-types": "^0.37.83",
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5",
+    "ioredis": "^5.4.1",
+    "tslib": "^2.8.1",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
-    "typescript": "^5.7.2",
-    "ts-node": "^10.9.2",
-    "nodemon": "^3.1.7",
-    "eslint": "^9.15.0",
     "@typescript-eslint/eslint-plugin": "^8.16.0",
     "@typescript-eslint/parser": "^8.16.0",
-    "prisma": "^6.1.0"
+    "concurrently": "^9.1.0",
+    "eslint": "^9.15.0",
+    "nodemon": "^3.1.7",
+    "prisma": "^6.1.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.21.0",
+    "typescript": "^5.7.2"
   }
 }

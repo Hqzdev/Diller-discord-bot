@@ -7,6 +7,7 @@ export async function getServerConfig(serverId: string) {
       roles: true,
       limits: true,
       enabledGames: true,
+      channelAccessRules: true,
     },
   });
 }
@@ -27,10 +28,76 @@ export async function updateServerChannels(serverId: string, data: {
   logChannelId?: string | null;
   ratingChannelId?: string | null;
   announceChannelId?: string | null;
+  /** Канал админа: меню с кнопкой [Создать событие] */
+  adminChannelId?: string | null;
+  /** Арена: публикация боёв и турниров */
+  arenaChannelId?: string | null;
+  /** Канал событий: покер/канат — дублирование анонса */
+  eventsChannelId?: string | null;
+  eventVoiceChannelId?: string | null;
+  /** 🎟️ Канал ставки — игроки: баланс, переводы, кнопки Вывести/Пополнить (тикеты) */
+  ticketsChannelId?: string | null;
+  /** ⚖️ Канал выдачи — админская бухгалтерия: тикеты и учёт */
+  accountingChannelId?: string | null;
+  ratingEmbedTitle?: string | null;
+  ratingEmbedDescription?: string | null;
+  /** ID админа с бизнес-счётом (10% с событий + комиссия игр) */
+  adminUserId?: string | null;
 }) {
   return prisma.serverConfig.update({
     where: { serverId },
     data,
+  });
+}
+
+/** Получить бизнес-баланс админа (0 если не настроен). */
+export async function getAdminBusinessBalance(serverId: string): Promise<number> {
+  const config = await prisma.serverConfig.findUnique({
+    where: { serverId },
+    select: { adminBusinessBalance: true },
+  });
+  return config?.adminBusinessBalance ?? 0;
+}
+
+/** Зачислить сумму на бизнес-счёт (adminBusinessBalance). Накапливается независимо от adminUserId. */
+export async function creditAdminBusinessBalance(serverId: string, amount: number): Promise<void> {
+  if (amount <= 0) return;
+  await prisma.serverConfig.update({
+    where: { serverId },
+    data: { adminBusinessBalance: { increment: amount } },
+  });
+}
+
+export async function updateServerRatingEmbed(serverId: string, data: {
+  ratingEmbedTitle?: string | null;
+  ratingEmbedDescription?: string | null;
+  ratingMessageId?: string | null;
+  ratingImage1?: string | null;
+  ratingImage2?: string | null;
+  ratingImage3?: string | null;
+  ratingImage4?: string | null;
+  ratingImage5?: string | null;
+  autoRatingInterval?: string | null;
+  ratingFormatConfig?: object | null;
+}) {
+  return prisma.serverConfig.update({
+    where: { serverId },
+    data,
+  });
+}
+
+/** Обновить конфиг одного формата рейтинга (white_flag, team_fight, funeral_fight). */
+export async function updateServerRatingFormatConfig(
+  serverId: string,
+  eventType: string,
+  data: { title?: string; image?: string },
+): Promise<void> {
+  const config = await getServerConfig(serverId);
+  const current = (config as { ratingFormatConfig?: Record<string, { title?: string; image?: string }> | null })?.ratingFormatConfig ?? {};
+  const updated = { ...current, [eventType]: { ...(current[eventType] ?? {}), ...data } };
+  await prisma.serverConfig.update({
+    where: { serverId },
+    data: { ratingFormatConfig: updated as object },
   });
 }
 
@@ -130,6 +197,62 @@ export async function updateServerLimits(serverId: string, limits: {
     }
   }
 
+  return getServerConfig(serverId);
+}
+
+/** channelAccessMode: "none" | "whitelist" | "blacklist" */
+export async function updateChannelAccessMode(serverId: string, mode: string) {
+  return prisma.serverConfig.update({
+    where: { serverId },
+    data: { channelAccessMode: mode || 'none' },
+  });
+}
+
+/** Список ID каналов из ChannelAccessRule */
+export async function getChannelAccessRuleIds(serverId: string): Promise<string[]> {
+  const config = await getServerConfig(serverId);
+  if (!config?.channelAccessRules) return [];
+  return (config.channelAccessRules as { channelId: string }[]).map((r) => r.channelId);
+}
+
+/** effectiveChannelId — для ветки это parentId, иначе channelId. */
+export function isChannelAllowedForGames(
+  config: { channelAccessMode?: string | null; gamesChannelId?: string | null; channelAccessRules?: { channelId: string }[] } | null,
+  effectiveChannelId: string,
+): boolean {
+  if (!config) return false;
+  const mode = config.channelAccessMode ?? 'none';
+  const rules = (config.channelAccessRules ?? []).map((r) => r.channelId);
+  const gamesChannelId = config.gamesChannelId;
+
+  if (mode === 'none') {
+    if (!gamesChannelId) return true;
+    return gamesChannelId === effectiveChannelId;
+  }
+  if (mode === 'whitelist') {
+    return rules.includes(effectiveChannelId);
+  }
+  if (mode === 'blacklist') {
+    if (rules.includes(effectiveChannelId)) return false;
+    return !gamesChannelId || gamesChannelId === effectiveChannelId;
+  }
+  return !gamesChannelId || gamesChannelId === effectiveChannelId;
+}
+
+/** Установить whitelist/blacklist каналов (полная замена списка) */
+export async function setChannelAccessRules(serverId: string, channelIds: string[]) {
+  const serverConfig = await ensureServerConfig(serverId);
+  await prisma.channelAccessRule.deleteMany({
+    where: { serverConfigId: serverConfig.id },
+  });
+  if (channelIds.length > 0) {
+    await prisma.channelAccessRule.createMany({
+      data: channelIds.map((channelId) => ({
+        serverConfigId: serverConfig.id,
+        channelId,
+      })),
+    });
+  }
   return getServerConfig(serverId);
 }
 
