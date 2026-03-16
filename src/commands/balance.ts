@@ -15,7 +15,7 @@ export async function handleBalance(interaction: ChatInputCommandInteraction) {
   let description: string;
   if (isAdminWithBusiness) {
     const businessBalance = await getAdminBusinessBalance(serverId);
-    const total = balance + businessBalance;
+    const total = balance + BigInt(businessBalance);
     description =
       `**Личный баланс:** ${balance} септимов\n` +
       `**Бизнес (10% с событий + комиссия игр):** ${businessBalance} септимов\n` +

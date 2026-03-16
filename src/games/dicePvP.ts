@@ -180,7 +180,7 @@ export async function handleDicePvPAccept(interaction: ButtonInteraction) {
   const config = await getServerConfig(session.serverId);
   const p1Profile = await getOrCreateProfile(session.serverId, session.player1Id);
   const p2Profile = await getOrCreateProfile(session.serverId, session.player2Id);
-  if (p2Profile.balance < session.stake) {
+  if (p2Profile.balance < BigInt(session.stake)) {
     return interaction.reply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Нужно ${session.stake}, баланс: ${p2Profile.balance}.`,
       flags: MessageFlags.Ephemeral,
@@ -319,4 +319,187 @@ export async function handleDicePvPCategory(interaction: import('discord.js').St
     content: `${UI_CONFIG.EMOJI.INFO} Теперь кости — один бросок 3 костей каждому (комбо бьёт не-комбо, иначе ничья).`,
     flags: MessageFlags.Ephemeral,
   }).catch(() => {});
+}
+
+/** Запуск Костей из лобби: 2 игрока — 1v1; >2 — все по кругу, каждый кидает, лучший выигрывает. */
+export async function startDiceFromLobby(
+  thread: ThreadChannel,
+  lobby: { serverId: string; memberIds: string[] },
+  minBet: number,
+): Promise<{ ok: boolean; error?: string }> {
+  const serverId = lobby.serverId;
+  const memberIds = [...lobby.memberIds];
+
+  const profiles = await Promise.all(memberIds.map((id) => getOrCreateProfile(serverId, id)));
+  const insufficient = memberIds.filter((_, i) => profiles[i].balance < BigInt(minBet));
+  if (insufficient.length > 0) {
+    return { ok: false, error: `Недостаточно средств у: ${insufficient.map((id) => `<@${id}>`).join(', ')}. Нужно ${minBet}.` };
+  }
+
+  if (memberIds.length === 2) {
+    const [p1, p2] = memberIds;
+    await adjustBalance({ serverId, userId: p1, delta: -minBet, reason: 'dice_pvp_bet' });
+    await adjustBalance({ serverId, userId: p2, delta: -minBet, reason: 'dice_pvp_bet' });
+    const p1Member = await thread.guild?.members.fetch(p1).catch(() => null);
+    const p2Member = await thread.guild?.members.fetch(p2).catch(() => null);
+    const session: DicePvPSession = {
+      serverId,
+      threadId: thread.id,
+      channelId: (thread.parent as TextChannel)?.id ?? thread.id,
+      player1Id: p1,
+      player2Id: p2,
+      stake: minBet,
+      phase: 'p1_roll',
+      player1RoleIds: p1Member?.roles.cache.map((r) => r.id) ?? [],
+      player2RoleIds: p2Member?.roles.cache.map((r) => r.id) ?? [],
+    };
+    await setDicePvPSession(session);
+    const embed = new EmbedBuilder()
+      .setTitle(`${UI_CONFIG.EMOJI.DICE} Игра началась`)
+      .setDescription(`Ставка **${minBet}** с каждого. <@${p1}>, нажми **Кинуть** — один бросок 3 костей.`)
+      .setColor(UI_CONFIG.COLORS.DICE);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId('dice:roll').setLabel('Кинуть').setStyle(ButtonStyle.Primary),
+    );
+    await thread.send({ embeds: [embed], components: [row] });
+    return { ok: true };
+  }
+
+  return startDiceMultiFromLobby(thread, lobby, minBet);
+}
+
+/** Мультиплеер кости: все кидают по кругу, лучший выигрывает. */
+async function startDiceMultiFromLobby(
+  thread: ThreadChannel,
+  lobby: { serverId: string; memberIds: string[] },
+  minBet: number,
+): Promise<{ ok: boolean; error?: string }> {
+  const serverId = lobby.serverId;
+  const key = `diceMulti:${serverId}:${thread.id}`;
+  const session = {
+    playerIds: [...lobby.memberIds],
+    currentIndex: 0,
+    rolls: [] as { playerId: string; dice: [number, number, number]; result: ReturnType<typeof evaluateCeelo> }[],
+    stake: minBet,
+    phase: 'rolling' as const,
+  };
+  await redis.set(key, JSON.stringify(session), 'EX', DICE_PVP_TTL);
+
+  for (const id of lobby.memberIds) {
+    await adjustBalance({ serverId, userId: id, delta: -minBet, reason: 'dice_multi_bet' });
+  }
+
+  const currentId = session.playerIds[session.currentIndex];
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости — по кругу`)
+    .setDescription(
+      `Ставка **${minBet}** с каждого. Все кидают по очереди.\n\n` +
+        `Ход: <@${currentId}> — нажми **Кинуть**.`,
+    )
+    .setColor(UI_CONFIG.COLORS.DICE);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId('diceMulti:roll').setLabel('Кинуть').setStyle(ButtonStyle.Primary),
+  );
+  await thread.send({ embeds: [embed], components: [row] });
+  return { ok: true };
+}
+
+export interface DiceMultiSession {
+  playerIds: string[];
+  currentIndex: number;
+  rolls: { playerId: string; dice: [number, number, number]; result: CeeloResult }[];
+  stake: number;
+  phase: 'rolling' | 'done';
+}
+
+export async function handleDiceMultiRoll(interaction: ButtonInteraction) {
+  if (!interaction.guild || !interaction.channel) return;
+  const key = `diceMulti:${interaction.guild.id}:${interaction.channel.id}`;
+  const raw = await redis.get(key);
+  if (!raw) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Сессия истекла.`, flags: MessageFlags.Ephemeral });
+  }
+  const session: DiceMultiSession = JSON.parse(raw);
+  if (session.phase !== 'rolling') return;
+
+  const currentId = session.playerIds[session.currentIndex];
+  if (interaction.user.id !== currentId) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Сейчас ход <@${currentId}>.`, flags: MessageFlags.Ephemeral });
+  }
+
+  const dice: [number, number, number] = [
+    crypto.randomInt(1, 7),
+    crypto.randomInt(1, 7),
+    crypto.randomInt(1, 7),
+  ];
+  const result = evaluateCeelo(dice[0], dice[1], dice[2]);
+  session.rolls.push({ playerId: currentId, dice, result });
+  session.currentIndex++;
+
+  if (session.currentIndex >= session.playerIds.length) {
+    session.phase = 'done';
+    await redis.del(key);
+
+    const config = await getServerConfig(interaction.guild.id);
+    const pot = session.stake * session.playerIds.length;
+    const sorted = [...session.rolls].sort((a, b) => {
+      const loss1 = a.result.type === 'instant_loss';
+      const loss2 = b.result.type === 'instant_loss';
+      if (loss1 && !loss2) return 1;
+      if (!loss1 && loss2) return -1;
+      if (loss1 && loss2) return 0;
+      const c1 = isCeeloCombo(a.result);
+      const c2 = isCeeloCombo(b.result);
+      if (c1 && !c2) return -1;
+      if (!c1 && c2) return 1;
+      if (c1 && c2) {
+        const m1 = (a.result as { multiplier?: number }).multiplier ?? 1;
+        const m2 = (b.result as { multiplier?: number }).multiplier ?? 1;
+        return m2 - m1;
+      }
+      const p1 = a.result.type === 'point' ? a.result.point : -1;
+      const p2 = b.result.type === 'point' ? b.result.point : -1;
+      return p2 - p1;
+    });
+    const winnerId = sorted[0].playerId;
+    const winnerMember = interaction.guild.members.cache.get(winnerId);
+    const vipMul = await getVipMultiplier(interaction.guild.id, winnerMember?.roles.cache.map((r) => r.id) ?? []);
+    const payout = Math.floor(calculatePayout(pot, vipMul, config?.casinoCommission ?? 0));
+    const { creditAdminCommissionFromPayout } = await import('../services/economy');
+    await creditAdminCommissionFromPayout(interaction.guild.id, pot, config?.casinoCommission ?? 0);
+    await adjustBalance({ serverId: interaction.guild.id, userId: winnerId, delta: payout, reason: 'dice_multi_win' });
+    await logBet({ serverId: interaction.guild.id, userId: winnerId, gameType: 'dice_pvp', betAmount: session.stake, payoutAmount: payout, outcome: 'win', seed: '' });
+    for (const r of session.rolls) {
+      if (r.playerId !== winnerId) {
+        await logBet({ serverId: interaction.guild.id, userId: r.playerId, gameType: 'dice_pvp', betAmount: session.stake, payoutAmount: 0, outcome: 'lose', seed: '' });
+      }
+    }
+
+    const lines = session.rolls.map((r) => {
+      const ds = `${diceStr(r.dice[0])} ${diceStr(r.dice[1])} ${diceStr(r.dice[2])}`;
+      return `<@${r.playerId}>: **${ds}** → ${ceeloResultLabel(r.result)}`;
+    });
+    const embed = new EmbedBuilder()
+      .setTitle(`${UI_CONFIG.EMOJI.DICE} Кости — результат`)
+      .setDescription(lines.join('\n') + `\n\n${UI_CONFIG.EMOJI.WIN} Победитель: <@${winnerId}> — **${payout}** септимов!`)
+      .setColor(UI_CONFIG.COLORS.WIN);
+    await interaction.update({ embeds: [], components: [] });
+    const ch = interaction.channel as import('discord.js').TextChannel;
+    return ch.send({ embeds: [embed] });
+  }
+
+  await redis.set(key, JSON.stringify(session), 'EX', DICE_PVP_TTL);
+  const nextId = session.playerIds[session.currentIndex];
+  const lastRoll = session.rolls[session.rolls.length - 1];
+  const ds = `${diceStr(lastRoll.dice[0])} ${diceStr(lastRoll.dice[1])} ${diceStr(lastRoll.dice[2])}`;
+
+  await interaction.update({ embeds: [], components: [] });
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.DICE} <@${currentId}> — бросок`)
+    .setDescription(`**${ds}** → ${ceeloResultLabel(lastRoll.result)}\n\nХод: <@${nextId}> — нажми **Кинуть**.`)
+    .setColor(UI_CONFIG.COLORS.DICE);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId('diceMulti:roll').setLabel('Кинуть').setStyle(ButtonStyle.Primary),
+  );
+  await (interaction.channel as import('discord.js').TextChannel).send({ embeds: [embed], components: [row] });
 }

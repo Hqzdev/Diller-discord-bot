@@ -146,8 +146,9 @@ async function sendBigWinAnnouncement(options: {
 
   const gameNames: Record<string, string> = {
     dice: 'Кости',
+    dicepoker: 'Покер на кубиках',
     intervention: 'Интервенция 21.5',
-    blind: 'Слепая ставка',
+    blind: 'Покер',
     duel: 'Дуэль',
     tug: 'Перетягивание каната',
     poker: 'Покер (2 vs 3 кости)',

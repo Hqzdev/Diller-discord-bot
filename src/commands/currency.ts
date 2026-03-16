@@ -60,7 +60,7 @@ export async function handleCurrencyRoot(interaction: ChatInputCommandInteractio
 
   if (sub === 'remove') {
     const profile = await getOrCreateProfile(serverId, userId);
-    const toRemove = Math.min(profile.balance, amount);
+    const toRemove = Math.min(Number(profile.balance), amount);
     if (toRemove <= 0) {
       return interaction.reply({
         content: `${UI_CONFIG.EMOJI.ERROR} У пользователя **${targetUser.tag}** баланс **${profile.balance}** — убирать нечего.`,

@@ -16,14 +16,15 @@ import {
   type ThreadChannel,
 } from 'discord.js';
 import crypto from 'node:crypto';
-import { UI_CONFIG } from '../config/ui';
+import { UI_CONFIG, getGameCommands } from '../config/ui';
 import { getServerConfig, isChannelAllowedForGames } from '../config/serverConfigService';
 import { redis } from '../db/redis';
 
 const TABLE_TTL = 86400; // 24 ч
 const GAME_OPTIONS: { value: string; label: string; emoji: string }[] = [
   { value: 'dice', label: 'Кости', emoji: '🎲' },
-  { value: 'blind', label: 'Слепая ставка', emoji: '🃏' },
+  { value: 'blind', label: 'Покер', emoji: '🃏' },
+  { value: 'dicepoker', label: 'Покер на кубиках', emoji: '🎲' },
   { value: 'duel', label: 'Дуэль', emoji: '⚔️' },
   { value: 'tug', label: 'Перетягивание каната', emoji: '🪢' },
   { value: 'intervention', label: 'Интервенция 21.5', emoji: '🃏' },
@@ -351,9 +352,10 @@ async function createTableAndRespond(
     await addAdminsToPrivateThread(interaction.guild, thread);
   }
 
+  const commands = getGameCommands(gameType);
   await thread
     .send({
-      content: `Стол **#${tableId}** создан. Игра: **${gameLabel(gameType)}**. Участники заходят по кнопке в канале. Играйте здесь в треде.`,
+      content: `Стол **#${tableId}** создан. Игра началась! Используйте в этом треде: ${commands}. Участники заходят по кнопке в канале.`,
     })
     .catch(() => null);
 
@@ -480,6 +482,14 @@ export async function handleTableButton(interaction: ButtonInteraction) {
         flags: MessageFlags.Ephemeral,
       });
     }
+    if (gameType === 'dicepoker') {
+      return interaction.reply({
+        content:
+          `${UI_CONFIG.EMOJI.TABLE} **Покер на кубиках** — через кнопку **«Создать стол»** в канале игр.\n\n` +
+          `Там: выберите игру → количество мест (2–6) → **банк стола** → создаётся ветка. Игроки заходят по списку «Активные столы» и нажимают **Играть**.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
     return createTableAndRespond(interaction, gameType, false);
   }
 
@@ -529,8 +539,9 @@ export async function handleTableButton(interaction: ButtonInteraction) {
     }
     const thread = await interaction.guild.channels.fetch(t.threadId).catch(() => null) as ThreadChannel | null;
     if (thread) {
+      const commands = getGameCommands(t.gameType);
       await thread.send({
-        content: `${UI_CONFIG.EMOJI.TABLE} Стол запущен. Игра: **${gameLabel(t.gameType)}**. Используйте команды в этом треде (например \`/dice\`, \`/duel\` и т.д.).`,
+        content: `${UI_CONFIG.EMOJI.TABLE} Стол запущен. Игра началась! Используйте в этом треде: ${commands}.`,
       }).catch(() => {});
     }
     return interaction.reply({

@@ -150,7 +150,7 @@ export async function handleInterventionBetModal(interaction: ModalSubmitInterac
   if (betAmount < config.minBet || betAmount > config.maxBet) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Ставка: ${config.minBet}–${config.maxBet}.`, flags: MessageFlags.Ephemeral });
   }
-  if (profile.balance < betAmount) {
+  if (profile.balance < BigInt(betAmount)) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Баланс: ${profile.balance}.`, flags: MessageFlags.Ephemeral });
   }
 
@@ -339,21 +339,21 @@ async function finishIntervention(
       const raw5 = session.betAmount * 5;
       payout = calculatePayout(raw5, vipMul, config?.casinoCommission);
       const { creditAdminCommissionFromPayout } = await import('../services/economy');
-      await creditAdminCommissionFromPayout(guild.id, raw5, config?.casinoCommission);
+      await creditAdminCommissionFromPayout(serverId, raw5, config?.casinoCommission);
       outcome = 'win';
       lines.push(`\n${UI_CONFIG.EMOJI.WIN} Ровно 21.5! Выигрыш x5 = **${payout}** септимов!`);
     } else if (session.total === 21) {
       const raw2 = session.betAmount * 2;
       payout = calculatePayout(raw2, vipMul, config?.casinoCommission);
       const { creditAdminCommissionFromPayout } = await import('../services/economy');
-      await creditAdminCommissionFromPayout(guild.id, raw2, config?.casinoCommission);
+      await creditAdminCommissionFromPayout(serverId, raw2, config?.casinoCommission);
       outcome = 'win';
       lines.push(`\n${UI_CONFIG.EMOJI.WIN} 21! Выигрыш x2 = **${payout}** септимов!`);
     } else if (session.total >= 17 && session.total < 21) {
       const raw15 = session.betAmount * 1.5;
       payout = calculatePayout(raw15, vipMul, config?.casinoCommission);
       const { creditAdminCommissionFromPayout } = await import('../services/economy');
-      await creditAdminCommissionFromPayout(guild.id, raw15, config?.casinoCommission);
+      await creditAdminCommissionFromPayout(serverId, raw15, config?.casinoCommission);
       outcome = 'win';
       lines.push(`\n${UI_CONFIG.EMOJI.WIN} Выигрыш x1.5 = **${payout}** септимов!`);
     }
@@ -640,7 +640,7 @@ export async function handleInterventionPvPBetModal(interaction: ModalSubmitInte
   }
   const prof1 = await getOrCreateProfile(serverId, challengerId);
   const prof2 = await getOrCreateProfile(serverId, opponentId);
-  if (prof1.balance < stake || prof2.balance < stake) {
+  if (prof1.balance < BigInt(stake) || prof2.balance < BigInt(stake)) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} У кого-то недостаточно средств.`, flags: MessageFlags.Ephemeral });
   }
 
@@ -685,4 +685,67 @@ export async function handleInterventionPvPBetModal(interaction: ModalSubmitInte
     new ButtonBuilder().setCustomId(`interventionPvP:stand:${challengerId}:${opponentId}`).setLabel('Пас').setStyle(ButtonStyle.Danger),
   );
   return interaction.reply({ embeds: [embed], components: [row] });
+}
+
+/** Запуск Интервенции 21.5 из лобби: 2 игрока — 1v1; >2 — все по кругу (каждый тянет, сравниваем). */
+export async function startInterventionFromLobby(
+  thread: import('discord.js').ThreadChannel,
+  lobby: { serverId: string; memberIds: string[] },
+  minBet: number,
+): Promise<{ ok: boolean; error?: string }> {
+  const serverId = lobby.serverId;
+  const [p1, p2] = lobby.memberIds;
+
+  if (lobby.memberIds.length !== 2) {
+    return { ok: false, error: 'Интервенция 21.5 пока только для 2 игроков.' };
+  }
+
+  const prof1 = await getOrCreateProfile(serverId, p1);
+  const prof2 = await getOrCreateProfile(serverId, p2);
+  if (prof1.balance < BigInt(minBet) || prof2.balance < BigInt(minBet)) {
+    return { ok: false, error: `Недостаточно средств. Нужно ${minBet} септимов с каждого.` };
+  }
+
+  await adjustBalance({ serverId, userId: p1, delta: -minBet, reason: 'intervention_pvp_bet' });
+  await adjustBalance({ serverId, userId: p2, delta: -minBet, reason: 'intervention_pvp_bet' });
+
+  const deck = createShuffledPvPDeck();
+  const session: InterventionPvPSession = {
+    player1Id: p1,
+    player2Id: p2,
+    stake: minBet,
+    deck,
+    p1Cards: [],
+    p2Cards: [],
+    p1Total: 0,
+    p2Total: 0,
+    p1Stood: false,
+    p2Stood: false,
+    p1Bust: false,
+    p2Bust: false,
+    currentTurn: '1',
+    phase: 'playing',
+    aceChoice: null,
+    seed: crypto.randomUUID(),
+  };
+  const key = interventionPvPKey(serverId, p1, p2);
+  await setSession(key, session);
+
+  const lines: string[] = [
+    `Банк: **${minBet * 2}** септимов`,
+    `<@${p1}>: (нет карт) → **0**`,
+    `<@${p2}>: (нет карт) → **0**`,
+    '',
+    `Ход: <@${p1}> — Ещё карту или Пас?`,
+  ];
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.INTERVENTION} Интервенция 21.5`)
+    .setDescription(lines.join('\n'))
+    .setColor(UI_CONFIG.COLORS.INTERVENTION);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`interventionPvP:hit:${p1}:${p2}`).setLabel('Ещё карту').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`interventionPvP:stand:${p1}:${p2}`).setLabel('Пас').setStyle(ButtonStyle.Danger),
+  );
+  await thread.send({ embeds: [embed], components: [row] });
+  return { ok: true };
 }

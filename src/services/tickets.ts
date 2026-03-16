@@ -43,7 +43,7 @@ export async function sendStakesPanelToChannel(
       '**Меню:** выберите действие ниже.\n\n' +
         '• **Баланс** — показать ваш баланс септимов.\n' +
         '• **Переводы** — перевод средств между игроками (в канале игр).\n' +
-        '• **Азартные игры** — кости, дуэль, слепая ставка и т.д. (в канале игр).\n\n' +
+        '• **Азартные игры** — кости, дуэль, Покер и т.д. (в канале игр).\n\n' +
         '**Тикеты:** кнопки **Вывести** и **Пополнить** создают тикет — с вами свяжутся.\n\n' +
         '_Ставки на бойцов появляются в арене при создании турнира._',
     )
@@ -57,7 +57,7 @@ export async function sendStakesPanelToChannel(
     .addOptions(
       { label: 'Показать баланс', value: 'balance', description: 'Ваш баланс септимов' },
       { label: 'Переводы', value: 'transfers', description: 'Переводы — в канале игр' },
-      { label: 'Азартные игры', value: 'bets', description: 'Кости, дуэль, слепая ставка — в канале игр' },
+      { label: 'Азартные игры', value: 'bets', description: 'Кости, дуэль, Покер — в канале игр' },
     );
 
   const rowSelect = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
@@ -88,7 +88,7 @@ export async function handleTicketsWithdraw(interaction: ButtonInteraction) {
   }
 
   const profile = await getOrCreateProfile(interaction.guild.id, interaction.user.id);
-  if (profile.balance < 1) {
+  if (profile.balance < 1n) {
     return interaction.reply({
       content: `${UI_CONFIG.EMOJI.ERROR} На балансе нет средств для вывода.`,
       flags: MessageFlags.Ephemeral,
@@ -136,7 +136,7 @@ export async function handleTicketsWithdrawModal(interaction: ModalSubmitInterac
   }
 
   const profile = await getOrCreateProfile(interaction.guild.id, interaction.user.id);
-  if (profile.balance < amount) {
+  if (profile.balance < BigInt(amount)) {
     return interaction.reply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Баланс: ${profile.balance} септимов.`,
       flags: MessageFlags.Ephemeral,
@@ -249,7 +249,7 @@ export async function handleTicketsStakesSelect(interaction: StringSelectMenuInt
     const gamesChannelId = (config as { gamesChannelId?: string | null })?.gamesChannelId ?? null;
     const chMention = gamesChannelId ? `<#${gamesChannelId}>` : 'канале игр';
     return interaction.reply({
-      content: `${UI_CONFIG.EMOJI.INFO} **Азартные игры** — кости, дуэль, слепая ставка, интервенция и др. доступны в ${chMention}.`,
+      content: `${UI_CONFIG.EMOJI.INFO} **Азартные игры** — кости, дуэль, Покер, интервенция и др. доступны в ${chMention}.`,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -282,7 +282,7 @@ export async function handleTicketsWithdrawApprove(interaction: ButtonInteractio
   }
 
   const profile = await getOrCreateProfile(interaction.guild.id, userId);
-  if (profile.balance < amount) {
+  if (profile.balance < BigInt(amount)) {
     return interaction.reply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Баланс <@${userId}>: ${profile.balance} септимов.`,
       flags: MessageFlags.Ephemeral,

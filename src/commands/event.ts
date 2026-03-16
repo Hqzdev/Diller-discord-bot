@@ -33,6 +33,7 @@ import {
   addEventParticipant,
   removeEventParticipant,
   getEventParticipants,
+  getEventTeamNames,
   sendOrUpdateAdminManagement,
   updateAdminManagementOnly,
   sendAdminSignUpNotification,
@@ -50,7 +51,10 @@ import {
   type BracketState,
 } from '../services/events';
 import { prisma } from '../db/client';
+import { redis } from '../db/redis';
 import { getLogClient } from '../services/logs';
+
+const ARENA_DRAFT_TTL = 300;
 import { getOrCreateProfile, adjustBalance } from '../services/economy';
 
 // ─── /event (корневая команда) ───
@@ -401,6 +405,29 @@ export async function handleArenaCreateSelect(interaction: StringSelectMenuInter
     return interaction.update({ content: `${UI_CONFIG.EMOJI.ERROR} Неизвестный тип.`, components: [] });
   }
 
+  if (eventType === 'team_fight') {
+    const select = new StringSelectMenuBuilder()
+      .setCustomId('arena:createTeamSizeSelect:team_fight')
+      .setPlaceholder('Размер команд (2v2, 3v3 … 10v10)')
+      .addOptions(
+        [2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({
+          label: `${n} на ${n}`,
+          value: String(n),
+          description: `${n} человек в команде`,
+        })),
+      );
+    const row = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
+    return interaction.update({
+      content: '**Командные бои** — выберите размер команд:',
+      components: [row],
+    });
+  }
+
+  return showCreateArenaModal(interaction, eventType);
+}
+
+async function showCreateArenaModal(interaction: StringSelectMenuInteraction | ButtonInteraction, eventType: string) {
+  const meta = ARENA_EVENT_TYPES[eventType] ?? { label: eventType };
   const modal = new ModalBuilder()
     .setCustomId(`event:createArenaModal:${eventType}`)
     .setTitle(`Создать: ${meta.label}`);
@@ -434,12 +461,11 @@ export async function handleArenaCreateSelect(interaction: StringSelectMenuInter
     .setPlaceholder('https://...')
     .setRequired(false);
 
-  // Одно поле: место события ИЛИ число для размера команды (Discord — макс. 5 полей в модалке)
   const placeOrTeamInput = new TextInputBuilder()
     .setCustomId('arena_placeOrTeam')
-    .setLabel('Место или размер команды (опц.)')
+    .setLabel(eventType === 'team_fight' ? 'Место события (опц.)' : 'Место или размер команды (опц.)')
     .setStyle(TextInputStyle.Short)
-    .setPlaceholder('Арена, голосовой — или число 2 для 2v2')
+    .setPlaceholder(eventType === 'team_fight' ? 'Арена, голосовой' : 'Арена — или число 2 для 2v2')
     .setRequired(false);
 
   modal.addComponents(
@@ -453,6 +479,20 @@ export async function handleArenaCreateSelect(interaction: StringSelectMenuInter
   return interaction.showModal(modal);
 }
 
+export async function handleArenaCreateTeamSizeSelect(interaction: StringSelectMenuInteraction) {
+  if (!interaction.guild) return;
+
+  const match = interaction.customId.match(/arena:createTeamSizeSelect:(.+)/);
+  const eventType = match?.[1] ?? 'team_fight';
+  const teamSize = parseInt(interaction.values[0] ?? '2', 10);
+  if (Number.isNaN(teamSize) || teamSize < 2 || teamSize > 10) {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Размер команды: от 2 до 10.`, flags: MessageFlags.Ephemeral });
+  }
+
+  await redis.set(`arena:createDraft:${interaction.user.id}`, JSON.stringify({ eventType, teamSize }), 'EX', ARENA_DRAFT_TTL);
+  return showCreateArenaModal(interaction, eventType);
+}
+
 export async function handleEventCreateArenaModal(interaction: ModalSubmitInteraction) {
   if (!interaction.guild) return;
 
@@ -463,9 +503,28 @@ export async function handleEventCreateArenaModal(interaction: ModalSubmitIntera
   const entryRaw = interaction.fields.getTextInputValue('arena_entryFee').trim();
   const coverUrl = interaction.fields.getTextInputValue('arena_cover')?.trim() || null;
   const placeOrTeam = interaction.fields.getTextInputValue('arena_placeOrTeam')?.trim() || '';
-  const isOnlyNumber = /^\d+$/.test(placeOrTeam);
-  const teamSize = isOnlyNumber ? parseInt(placeOrTeam, 10) : null;
-  const place = isOnlyNumber ? null : (placeOrTeam || null);
+  let teamSize: bigint | null = null;
+  let place: string | null = null;
+
+  const draftRaw = await redis.get(`arena:createDraft:${interaction.user.id}`);
+  if (eventType === 'team_fight' && draftRaw) {
+    try {
+      const draft = JSON.parse(draftRaw) as { eventType?: string; teamSize?: number };
+      if (draft.teamSize != null && draft.teamSize >= 2 && draft.teamSize <= 10) {
+        teamSize = BigInt(draft.teamSize);
+      }
+      await redis.del(`arena:createDraft:${interaction.user.id}`);
+    } catch {
+      await redis.del(`arena:createDraft:${interaction.user.id}`);
+    }
+    place = placeOrTeam || null;
+  } else {
+    const isOnlyNumber = /^\d+$/.test(placeOrTeam);
+    const teamSizeRaw = isOnlyNumber ? parseInt(placeOrTeam, 10) : null;
+    teamSize = teamSizeRaw != null && !Number.isNaN(teamSizeRaw) && teamSizeRaw >= 2 && teamSizeRaw <= 100
+      ? BigInt(teamSizeRaw) : null;
+    place = isOnlyNumber ? null : (placeOrTeam || null);
+  }
 
   const scheduledAt = parseDateMSK(dateRaw);
   if (!scheduledAt) {
@@ -505,7 +564,7 @@ export async function handleEventCreateArenaModal(interaction: ModalSubmitIntera
     channelId: announceChannelId ?? undefined,
     entryFee: entryFee || null,
     coverImageUrl: coverUrl,
-    teamSize: teamSize != null && !Number.isNaN(teamSize) ? teamSize : null,
+    teamSize,
     place,
   });
 
@@ -517,7 +576,7 @@ export async function handleEventCreateArenaModal(interaction: ModalSubmitIntera
       title: event.title,
       eventType: event.eventType,
       scheduledAt: event.scheduledAt,
-      entryFee: event.entryFee,
+      entryFee: event.entryFee != null ? Number(event.entryFee) : null,
       coverImageUrl: event.coverImageUrl,
       serverId: event.serverId,
       place: event.place,
@@ -542,7 +601,7 @@ export async function handleEventCreateArenaModal(interaction: ModalSubmitIntera
 
 // ─── Записаться на турнир / Отказаться ───
 
-/** Сразу показываем модал без await — иначе Unknown interaction при задержках. Проверка события в handleArenaSignUpModal. */
+/** Для командного боя: сначала выбор роли (лидер/член). */
 export async function handleArenaSignUpButton(interaction: ButtonInteraction) {
   if (!interaction.guild) return;
 
@@ -551,11 +610,32 @@ export async function handleArenaSignUpButton(interaction: ButtonInteraction) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Ошибка.`, flags: MessageFlags.Ephemeral });
   }
 
-  // Показываем модал сразу, без getEventById — Discord даёт ~3 сек на первый ответ
+  const event = await getEventById(eventId);
+  if (!event || event.serverId !== interaction.guild.id || event.status !== 'scheduled') {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Событие не найдено или запись закрыта.`, flags: MessageFlags.Ephemeral });
+  }
+
+  if (event.eventType === 'team_fight') {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`arena:signUpRole:${eventId}:leader`)
+        .setLabel('Лидер команды')
+        .setStyle(ButtonStyle.Primary),
+      new ButtonBuilder()
+        .setCustomId(`arena:signUpRole:${eventId}:member`)
+        .setLabel('Член команды')
+        .setStyle(ButtonStyle.Secondary),
+    );
+    return interaction.editReply({
+      content: '**Командный бой** — выберите роль:\n• **Лидер команды** — создать новую команду\n• **Член команды** — записаться в существующую команду',
+      components: [row],
+    });
+  }
+
   const modal = new ModalBuilder()
     .setCustomId(`arena:signUpModal:${eventId}`)
     .setTitle('Запись на турнир');
-
   modal.addComponents(
     new ActionRowBuilder<TextInputBuilder>().addComponents(
       new TextInputBuilder().setCustomId('name').setLabel('Имя').setStyle(TextInputStyle.Short).setPlaceholder('Имя персонажа или ник').setRequired(true),
@@ -564,13 +644,106 @@ export async function handleArenaSignUpButton(interaction: ButtonInteraction) {
       new TextInputBuilder().setCustomId('primeTime').setLabel('Прайм тайм').setStyle(TextInputStyle.Short).setPlaceholder('Когда удобно').setRequired(false),
     ),
     new ActionRowBuilder<TextInputBuilder>().addComponents(
-      new TextInputBuilder().setCustomId('weaponType').setLabel('Тип оружия').setStyle(TextInputStyle.Short).setPlaceholder('Меч, лук... (для покера/каната — необязательно)').setRequired(false),
+      new TextInputBuilder().setCustomId('weaponType').setLabel('Тип оружия').setStyle(TextInputStyle.Short).setPlaceholder('Меч, лук...').setRequired(false),
     ),
     new ActionRowBuilder<TextInputBuilder>().addComponents(
       new TextInputBuilder().setCustomId('armorType').setLabel('Тип брони').setStyle(TextInputStyle.Short).setPlaceholder('Лёгкая, тяжёлая...').setRequired(false),
     ),
   );
+  return interaction.showModal(modal);
+}
 
+/** Лидер команды → модал с названием команды. Член команды → меню выбора команды. */
+export async function handleArenaSignUpRoleButton(interaction: ButtonInteraction) {
+  if (!interaction.guild) return;
+
+  const match = interaction.customId.match(/arena:signUpRole:(\d+):(leader|member)/);
+  const eventId = match ? parseInt(match[1], 10) : 0;
+  const role = match?.[2];
+
+  const event = await getEventById(eventId);
+  if (!event || event.serverId !== interaction.guild.id || event.status !== 'scheduled') {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Событие не найдено или запись закрыта.`, flags: MessageFlags.Ephemeral });
+  }
+  if (event.eventType !== 'team_fight') return;
+
+  if (role === 'leader') {
+    const modal = new ModalBuilder()
+      .setCustomId(`arena:signUpLeaderModal:${eventId}`)
+      .setTitle('Лидер команды — создание команды');
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder().setCustomId('teamName').setLabel('Название команды (идёт в рейтинг)').setStyle(TextInputStyle.Short).setPlaceholder('Крысиная братва').setRequired(true),
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder().setCustomId('name').setLabel('Имя').setStyle(TextInputStyle.Short).setPlaceholder('Имя персонажа или ник').setRequired(true),
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder().setCustomId('primeTime').setLabel('Прайм тайм').setStyle(TextInputStyle.Short).setPlaceholder('Когда удобно').setRequired(false),
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder().setCustomId('weaponType').setLabel('Тип оружия').setStyle(TextInputStyle.Short).setPlaceholder('Меч, лук...').setRequired(false),
+      ),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder().setCustomId('armorType').setLabel('Тип брони').setStyle(TextInputStyle.Short).setPlaceholder('Лёгкая, тяжёлая...').setRequired(false),
+      ),
+    );
+    return interaction.showModal(modal);
+  }
+
+  if (role === 'member') {
+    const teams = await getEventTeamNames(eventId);
+    if (teams.length === 0) {
+      return interaction.reply({
+        content: `${UI_CONFIG.EMOJI.INFO} Пока нет зарегистрированных команд. Создайте команду как **лидер** или дождитесь, пока кто-то создаст.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    const select = new StringSelectMenuBuilder()
+      .setCustomId(`arena:signUpTeamSelect:${eventId}`)
+      .setPlaceholder('Выберите команду')
+      .addOptions(teams.slice(0, 25).map((t) => ({ label: t, value: t.slice(0, 100) })));
+    const row = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
+    return interaction.reply({
+      content: 'Выберите команду, в которую хотите записаться:',
+      components: [row],
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+}
+
+/** Член команды выбрал команду → модал с данными (teamName в customId). */
+export async function handleArenaSignUpTeamSelect(interaction: StringSelectMenuInteraction) {
+  if (!interaction.guild) return;
+
+  const match = interaction.customId.match(/arena:signUpTeamSelect:(\d+)/);
+  const eventId = match ? parseInt(match[1], 10) : 0;
+  const teamName = interaction.values[0]?.trim();
+  if (!teamName) return;
+
+  const event = await getEventById(eventId);
+  if (!event || event.serverId !== interaction.guild.id || event.status !== 'scheduled') {
+    return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Событие не найдено или запись закрыта.`, flags: MessageFlags.Ephemeral });
+  }
+
+  const safeTeam = Buffer.from(teamName, 'utf8').toString('base64url').slice(0, 60);
+  const modal = new ModalBuilder()
+    .setCustomId(`arena:signUpMemberModal:${eventId}:${safeTeam}`)
+    .setTitle('Член команды — запись');
+  modal.addComponents(
+    new ActionRowBuilder<TextInputBuilder>().addComponents(
+      new TextInputBuilder().setCustomId('name').setLabel('Имя').setStyle(TextInputStyle.Short).setPlaceholder('Имя персонажа или ник').setRequired(true),
+    ),
+    new ActionRowBuilder<TextInputBuilder>().addComponents(
+      new TextInputBuilder().setCustomId('primeTime').setLabel('Прайм тайм').setStyle(TextInputStyle.Short).setPlaceholder('Когда удобно').setRequired(false),
+    ),
+    new ActionRowBuilder<TextInputBuilder>().addComponents(
+      new TextInputBuilder().setCustomId('weaponType').setLabel('Тип оружия').setStyle(TextInputStyle.Short).setPlaceholder('Меч, лук...').setRequired(false),
+    ),
+    new ActionRowBuilder<TextInputBuilder>().addComponents(
+      new TextInputBuilder().setCustomId('armorType').setLabel('Тип брони').setStyle(TextInputStyle.Short).setPlaceholder('Лёгкая, тяжёлая...').setRequired(false),
+    ),
+  );
   return interaction.showModal(modal);
 }
 
@@ -585,10 +758,10 @@ export async function handleArenaSignUpModal(interaction: ModalSubmitInteraction
     return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Событие не найдено или запись закрыта.` });
   }
 
-  const entryFee = event.entryFee ?? 0;
+  const entryFee = event.entryFee != null ? Number(event.entryFee) : 0;
   const userId = interaction.user.id;
   const profile = await getOrCreateProfile(interaction.guild.id, userId);
-  if (profile.balance < entryFee) {
+  if (profile.balance < BigInt(entryFee)) {
     return interaction.editReply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Взнос: ${entryFee}.`,
     });
@@ -609,7 +782,7 @@ export async function handleArenaSignUpModal(interaction: ModalSubmitInteraction
   })();
 
   await adjustBalance({ serverId: interaction.guild.id, userId, delta: -entryFee, reason: `arena_event_${eventId}_entry` });
-  await addEventParticipant(eventId, { userId, name, primeTime, weaponType, armorType, paidAmount: entryFee });
+  await addEventParticipant(eventId, { userId, name, primeTime, weaponType, armorType, paidAmount: entryFee, teamName: null });
 
   const client = getLogClient();
   if (client) {
@@ -620,6 +793,108 @@ export async function handleArenaSignUpModal(interaction: ModalSubmitInteraction
 
   return interaction.editReply({
     content: `${UI_CONFIG.EMOJI.SUCCESS} Вы записаны на **${event.title}**. Взнос ${entryFee} септимов списан. Деньги при отказе не возвращаются.`,
+  });
+}
+
+export async function handleArenaSignUpLeaderModal(interaction: ModalSubmitInteraction) {
+  if (!interaction.guild) return;
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const match = interaction.customId.match(/arena:signUpLeaderModal:(\d+)/);
+  const eventId = match ? parseInt(match[1], 10) : 0;
+  const event = await getEventById(eventId);
+  if (!event || event.serverId !== interaction.guild.id || event.status !== 'scheduled') {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Событие не найдено или запись закрыта.` });
+  }
+  if (event.eventType !== 'team_fight') return;
+
+  const entryFee = event.entryFee != null ? Number(event.entryFee) : 0;
+  const userId = interaction.user.id;
+  const profile = await getOrCreateProfile(interaction.guild.id, userId);
+  if (profile.balance < BigInt(entryFee)) {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Взнос: ${entryFee}.` });
+  }
+  const existing = await getEventParticipants(eventId);
+  if (existing.some((p) => p.userId === userId)) {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.INFO} Вы уже записаны.` });
+  }
+
+  const teamName = interaction.fields.getTextInputValue('teamName')?.trim() || null;
+  const name = interaction.fields.getTextInputValue('name')?.trim() || null;
+  const primeTime = interaction.fields.getTextInputValue('primeTime')?.trim() || null;
+  const weaponType = interaction.fields.getTextInputValue('weaponType')?.trim() || null;
+  const armorType = interaction.fields.getTextInputValue('armorType')?.trim() || null;
+
+  if (!teamName || teamName.length > 50) {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Укажите название команды (до 50 символов).` });
+  }
+
+  await adjustBalance({ serverId: interaction.guild.id, userId, delta: -entryFee, reason: `arena_event_${eventId}_entry` });
+  await addEventParticipant(eventId, { userId, name, primeTime, weaponType, armorType, paidAmount: entryFee, teamName });
+
+  const client = getLogClient();
+  if (client) {
+    await sendAdminSignUpNotification(client, interaction.guild.id, eventId, event.title, userId, `${name} (лидер «${teamName}»)`);
+    await updateAdminManagementOnly(client, eventId);
+    await updateArenaAnnounce(client, eventId);
+  }
+  return interaction.editReply({
+    content: `${UI_CONFIG.EMOJI.SUCCESS} Вы записаны как **лидер команды «${teamName}»** на **${event.title}**. Взнос ${entryFee} септимов списан.\n_➕ Добавлена новая команда._`,
+  });
+}
+
+export async function handleArenaSignUpMemberModal(interaction: ModalSubmitInteraction) {
+  if (!interaction.guild) return;
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const match = interaction.customId.match(/arena:signUpMemberModal:(\d+):([A-Za-z0-9_-]+)/);
+  const eventId = match ? parseInt(match[1], 10) : 0;
+  const teamNameEnc = match?.[2];
+  let teamName = '';
+  try {
+    teamName = teamNameEnc ? Buffer.from(teamNameEnc, 'base64url').toString('utf8') : '';
+  } catch {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Ошибка данных. Попробуйте снова.` });
+  }
+
+  const event = await getEventById(eventId);
+  if (!event || event.serverId !== interaction.guild.id || event.status !== 'scheduled') {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Событие не найдено или запись закрыта.` });
+  }
+  if (event.eventType !== 'team_fight') return;
+
+  const entryFee = event.entryFee != null ? Number(event.entryFee) : 0;
+  const userId = interaction.user.id;
+  const profile = await getOrCreateProfile(interaction.guild.id, userId);
+  if (profile.balance < BigInt(entryFee)) {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Взнос: ${entryFee}.` });
+  }
+  const existing = await getEventParticipants(eventId);
+  if (existing.some((p) => p.userId === userId)) {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.INFO} Вы уже записаны.` });
+  }
+
+  const teams = await getEventTeamNames(eventId);
+  if (!teams.includes(teamName)) {
+    return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Команда «${teamName}» больше не найдена. Выберите другую.` });
+  }
+
+  const name = interaction.fields.getTextInputValue('name')?.trim() || null;
+  const primeTime = interaction.fields.getTextInputValue('primeTime')?.trim() || null;
+  const weaponType = interaction.fields.getTextInputValue('weaponType')?.trim() || null;
+  const armorType = interaction.fields.getTextInputValue('armorType')?.trim() || null;
+
+  await adjustBalance({ serverId: interaction.guild.id, userId, delta: -entryFee, reason: `arena_event_${eventId}_entry` });
+  await addEventParticipant(eventId, { userId, name, primeTime, weaponType, armorType, paidAmount: entryFee, teamName });
+
+  const client = getLogClient();
+  if (client) {
+    await sendAdminSignUpNotification(client, interaction.guild.id, eventId, event.title, userId, `${name} (команда «${teamName}»)`);
+    await updateAdminManagementOnly(client, eventId);
+    await updateArenaAnnounce(client, eventId);
+  }
+  return interaction.editReply({
+    content: `${UI_CONFIG.EMOJI.SUCCESS} Вы записаны в команду **«${teamName}»** на **${event.title}**. Взнос ${entryFee} септимов списан.\n_➖ Присоединились к существующей команде._`,
   });
 }
 
@@ -665,6 +940,21 @@ export async function handleArenaAdminStart(interaction: ButtonInteraction) {
   const event = await getEventWithParticipants(eventId);
   if (!event || event.serverId !== interaction.guild.id || event.status !== 'scheduled') {
     return interaction.editReply({ content: `${UI_CONFIG.EMOJI.ERROR} Событие не найдено или уже начато.` });
+  }
+
+  if (event.eventType === 'team_fight') {
+    const byTeam = new Map<string, typeof event.participants>();
+    for (const p of event.participants) {
+      const team = (p as { teamName?: string | null }).teamName?.trim() || 'Без команды';
+      if (!byTeam.has(team)) byTeam.set(team, []);
+      byTeam.get(team)!.push(p);
+    }
+    const teamsWithAtLeastOne = Array.from(byTeam.values()).filter((arr) => arr.length >= 1);
+    if (teamsWithAtLeastOne.length < 2) {
+      return interaction.editReply({
+        content: `${UI_CONFIG.EMOJI.ERROR} Для старта командного боя нужны **минимум 2 команды**, в каждой — хотя бы 1 участник. Сейчас команд: **${teamsWithAtLeastOne.length}**.`,
+      });
+    }
   }
 
   const configForChannels = await getServerConfig(interaction.guild.id) as { arenaChannelId?: string | null; eventsChannelId?: string | null };
@@ -790,7 +1080,7 @@ export async function handleArenaAdminExportExcel(interaction: ButtonInteraction
   let filePath = getDailyExportFilePath(interaction.guild.id);
 
   if (!filePath) {
-    const totalPool = event.participants.length * (event.entryFee ?? 0) + (event.prizePoolBonus ?? 0);
+    const totalPool = event.participants.length * (event.entryFee != null ? Number(event.entryFee) : 0) + (event.prizePoolBonus ?? 0);
     appendEventToDailyFile(interaction.guild.id, {
       id: event.id,
       title: event.title,
@@ -804,7 +1094,7 @@ export async function handleArenaAdminExportExcel(interaction: ButtonInteraction
         primeTime: p.primeTime,
         paidAmount: p.paidAmount ?? 0,
       })),
-      entryFee: event.entryFee,
+      entryFee: event.entryFee != null ? Number(event.entryFee) : null,
       totalPool,
       totalExpenses: event.totalExpenses,
     });
@@ -1123,7 +1413,7 @@ export async function handleArenaBetSelect(interaction: StringSelectMenuInteract
         .setCustomId('amount')
         .setLabel('Сумма ставки (септимы)')
         .setStyle(TextInputStyle.Short)
-        .setPlaceholder('100')
+        .setPlaceholder('100 (макс. 5000)')
         .setRequired(true),
     ),
   );
@@ -1139,8 +1429,15 @@ export async function handleArenaBetModal(interaction: ModalSubmitInteraction) {
   const amountRaw = interaction.fields.getTextInputValue('amount')?.trim() ?? '';
   const amount = parseInt(amountRaw, 10);
 
+  const ARENA_BET_MAX = 5000;
   if (Number.isNaN(eventId) || Number.isNaN(participantId) || Number.isNaN(amount) || amount < 1) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Укажите корректную сумму.`, flags: MessageFlags.Ephemeral });
+  }
+  if (amount > ARENA_BET_MAX) {
+    return interaction.reply({
+      content: `${UI_CONFIG.EMOJI.ERROR} Максимальная ставка на турнир — **${ARENA_BET_MAX}** септимов.`,
+      flags: MessageFlags.Ephemeral,
+    });
   }
 
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -1156,7 +1453,7 @@ export async function handleArenaBetModal(interaction: ModalSubmitInteraction) {
 
   const userId = interaction.user.id;
   const profile = await getOrCreateProfile(interaction.guild.id, userId);
-  if (profile.balance < amount) {
+  if (profile.balance < BigInt(amount)) {
     return interaction.editReply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Баланс: ${profile.balance} септимов.`,
     });
@@ -1223,11 +1520,22 @@ export async function handleArenaAdminWinner(interaction: ButtonInteraction) {
   const serverId = interaction.guild.id;
   const client = getLogClient();
 
+  // Похоронный бой: проигравший не получает выплат со ставок (мёртв — 0 септимов и всё)
+  const loserParticipantId = pair.find((id) => id !== winnerParticipantId);
+  const loserParticipant = loserParticipantId != null ? event.participants.find((p) => p.id === loserParticipantId) : null;
+  const funeralLoserUserId = event.eventType === 'funeral_fight' && loserParticipant ? loserParticipant.userId : null;
+
   const bets = await prisma.eventBet.findMany({
     where: { eventId, participantId: winnerParticipantId, paid: false },
   });
   const payouts: { userId: string; amount: number }[] = [];
   for (const bet of bets) {
+    if (funeralLoserUserId && bet.userId === funeralLoserUserId) {
+      // Проигравший в похоронном — не платим, ставка сгорает и идёт в бизнес
+      const { creditAdminBusinessBalance } = await import('../config/serverConfigService');
+      await creditAdminBusinessBalance(serverId, bet.amount);
+      continue;
+    }
     const payoutAmount = bet.amount * 2;
     await adjustBalance({
       serverId,
@@ -1239,20 +1547,59 @@ export async function handleArenaAdminWinner(interaction: ButtonInteraction) {
     await prisma.eventBet.update({ where: { id: bet.id }, data: { paid: true } });
   }
 
+  // Проигрышные ставки (на проигравшего бойца) идут в казино / бизнес
+  if (loserParticipantId != null) {
+    const losingBets = await prisma.eventBet.findMany({
+      where: { eventId, participantId: loserParticipantId },
+    });
+    const totalLost = losingBets.reduce((s, b) => s + b.amount, 0);
+    if (totalLost > 0) {
+      const { creditAdminBusinessBalance } = await import('../config/serverConfigService');
+      await creditAdminBusinessBalance(serverId, totalLost);
+    }
+  }
+
   const arenaFightTypes = ['white_flag', 'team_fight', 'funeral_fight'];
   if (arenaFightTypes.includes(event.eventType)) {
+    const winnerTeamName = event.eventType === 'team_fight'
+      ? ((winnerParticipant as { teamName?: string | null }).teamName?.trim() || null)
+      : null;
     await prisma.arenaFightWin.create({
       data: {
         serverId,
         userId: winnerParticipant.userId,
         eventType: event.eventType,
         eventId,
+        teamName: winnerTeamName,
+      },
+    });
+  }
+
+  // Похоронный бой — проигравший «умирает»: баланс обнуляется, победы и win streak сбрасываются
+  if (event.eventType === 'funeral_fight' && loserParticipant) {
+    const profile = await getOrCreateProfile(serverId, loserParticipant.userId);
+    if (profile.balance > 0n) {
+      await adjustBalance({
+        serverId,
+        userId: loserParticipant.userId,
+        delta: -Number(profile.balance),
+        reason: 'funeral_fight_death',
+      });
+    }
+    await prisma.arenaFightWin.deleteMany({
+      where: {
+        serverId,
+        userId: loserParticipant.userId,
+        eventType: 'funeral_fight',
       },
     });
   }
 
   if (client) {
-    await postFightResultToArena(client, serverId, event.title, fightNumber, winnerParticipant.userId);
+    const winnerTeamName = event.eventType === 'team_fight'
+      ? ((winnerParticipant as { teamName?: string | null }).teamName?.trim() || null)
+      : null;
+    await postFightResultToArena(client, serverId, event.title, fightNumber, winnerParticipant.userId, winnerTeamName);
     await sendPayoutLogToAccounting(client, serverId, payouts, eventId);
   }
 
@@ -1279,8 +1626,13 @@ export async function handleArenaAdminWinner(interaction: ButtonInteraction) {
     await updateRatingMessage(client, serverId);
   }
 
+  const winnerLabel = event.eventType === 'team_fight'
+    ? ((winnerParticipant as { teamName?: string | null }).teamName?.trim()
+      ? `команда «${(winnerParticipant as { teamName?: string | null }).teamName}» (<@${winnerParticipant.userId}>)`
+      : `<@${winnerParticipant.userId}>`)
+    : `<@${winnerParticipant.userId}>`;
   return interaction.editReply({
-    content: `${UI_CONFIG.EMOJI.SUCCESS} Победитель засчитан: <@${winnerParticipant.userId}>.${payouts.length ? ` Выплаты по ставкам отправлены в канал выдачи (${payouts.length} чел.).` : ''}${isChampion ? ' Турнир завершён.' : ''}`,
+    content: `${UI_CONFIG.EMOJI.SUCCESS} Победитель засчитан: ${winnerLabel}.${payouts.length ? ` Выплаты по ставкам отправлены в канал выдачи (${payouts.length} чел.).` : ''}${isChampion ? ' Турнир завершён.' : ''}`,
   });
 }
 

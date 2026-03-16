@@ -85,7 +85,7 @@ export async function handleDiceBetModal(interaction: ModalSubmitInteraction) {
   if (betAmount < config.minBet || betAmount > config.maxBet) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Ставка должна быть между ${config.minBet} и ${config.maxBet}.`, flags: MessageFlags.Ephemeral });
   }
-  if (profile.balance < betAmount) {
+  if (profile.balance < BigInt(betAmount)) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Баланс: ${profile.balance}.`, flags: MessageFlags.Ephemeral });
   }
 

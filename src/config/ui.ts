@@ -93,4 +93,18 @@ export const UI_CONFIG = {
     CHART: '📈',
     TARGET: '🎯',
   },
+
+  /** Команды по типу игры — только для выбранной игры. */
+  GAME_COMMANDS: {
+    dice: '**Кости** (`/dice opponent:@игрок`)',
+    duel: '**Дуэль** (`/duel opponent:@игрок`)',
+    blind: '**Покер** (`/blind`)',
+    dicepoker: '**Покер на кубиках** (кнопка «Создать стол» → выберите игру)',
+    intervention: '**Интервенция 21.5** (`/intervention opponent:@игрок`)',
+    tug: '**Перетягивание каната** (`/tug`)',
+  } as const,
 } as const;
+
+export function getGameCommands(gameType: string): string {
+  return UI_CONFIG.GAME_COMMANDS[gameType as keyof typeof UI_CONFIG.GAME_COMMANDS] ?? gameType;
+}

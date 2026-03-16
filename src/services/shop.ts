@@ -120,7 +120,7 @@ export async function handleShop(interaction: ChatInputCommandInteraction) {
         .setCustomId(`shop:buy:${item.key}`)
         .setLabel(`${item.emoji} ${item.name} (${item.price})`)
         .setStyle(ButtonStyle.Primary)
-        .setDisabled(profile.balance < item.price),
+        .setDisabled(profile.balance < BigInt(item.price)),
     );
   }
   if (currentRow.components.length > 0) rows.push(currentRow);
@@ -146,7 +146,7 @@ export async function handleShopButton(interaction: ButtonInteraction) {
 
   const profile = await getOrCreateProfile(serverId, interaction.user.id);
 
-  if (profile.balance < item.price) {
+  if (profile.balance < BigInt(item.price)) {
     return interaction.reply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Нужно **${item.price}**, у вас **${profile.balance}**.`,
       flags: MessageFlags.Ephemeral,

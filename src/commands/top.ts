@@ -1,13 +1,16 @@
 import { EmbedBuilder } from 'discord.js';
 import type { Client } from 'discord.js';
 import { UI_CONFIG } from '../config/ui';
-import { getTopByArenaFightWins, ARENA_FIGHT_TYPES } from '../services/economy';
+import { getTopByArenaFightWins, getTeamFightRosters, ARENA_FIGHT_TYPES } from '../services/economy';
 import { getServerConfig } from '../config/serverConfigService';
 import { prisma } from '../db/client';
 
 const TOP_PLACES = 5;
 
-const PLACE_LABELS = ['Чемпион', '2 место', '3 место', '4 место', '5 место'];
+/** Невидимый символ для выравнивания рейтинга */
+const PAD = '\u3164'.repeat(10);
+
+const PLACE_LABELS = [`Чемпион${PAD}`, `2 место${PAD}`, `3 место${PAD}`, `4 место${PAD}`, `5 место${PAD}`];
 
 /** Картинка-разделитель между местами (как на скрине) */
 const RATING_DIVIDER_IMAGE =
@@ -21,6 +24,13 @@ const PLACE_ICONS = [
   'https://cdn.discordapp.com/attachments/1471462038998880430/1471462088680538175/4444.png',
   'https://cdn.discordapp.com/attachments/1471462038998880430/1471462087422378079/555.png',
 ];
+
+/** Цвета эмбедов по форматам боёв */
+const RATING_COLORS: Record<string, number> = {
+  white_flag: 0xc0392b,   // тёмно-красный
+  team_fight: 0x2980b9,  // синий
+  funeral_fight: 0x2c3e50, // тёмно-серый
+};
 
 /** Баннеры и картинки по форматам */
 const DEFAULT_FORMAT_CONFIG: Record<string, { title: string; bannerImage: string }> = {
@@ -40,13 +50,28 @@ const DEFAULT_FORMAT_CONFIG: Record<string, { title: string; bannerImage: string
 
 type RatingFormatConfig = Record<string, { title?: string; image?: string }>;
 
-/** Текст для места: с данными или плейсхолдер «Чемпион: @ Имя (пишет админ)» */
-function getPlaceText(index: number, userId?: string, winsCount?: number): string {
-  const label = PLACE_LABELS[index] ?? `${index + 1} место`;
-  if (userId != null && winsCount != null) {
-    return `${label}: <@${userId}> — **${winsCount}** побед в битвах`;
+/** Текст для места. Без лишней пустой строки между заголовком и данными. */
+function getPlaceText(
+  index: number,
+  userId?: string,
+  winsCount?: number,
+  teamName?: string,
+  roster?: { userId: string; winsInTeam: number }[],
+): string {
+  const label = PLACE_LABELS[index] ?? `${index + 1} место${PAD}`;
+  if (teamName != null && winsCount != null) {
+    let text = `# ${label}\n**${teamName}** — **${winsCount}** побед в битвах`;
+    if (roster && roster.length > 0) {
+      const members = roster.slice(0, 10).map((r) => `<@${r.userId}>`).join(', ');
+      const more = roster.length > 10 ? '…' : '';
+      text += `\n_Состав:_ ${members}${more}`;
+    }
+    return text;
   }
-  return `${label}: @ Имя (пишет админ)`;
+  if (userId != null && winsCount != null) {
+    return `# ${label}\n<@${userId}> — **${winsCount}** побед в битвах`;
+  }
+  return `# ${label}\n@ Имя (пишет админ)`;
 }
 
 /** 10 эмбедов по формату: баннер + 5 блоков (иконка + текст) + 4 разделителя между ними, как на скрине */
@@ -60,32 +85,33 @@ async function buildFormatRatingEmbeds(
   const bannerImage = config?.image?.trim() || def.bannerImage;
 
   const embeds: EmbedBuilder[] = [];
+  const color = RATING_COLORS[eventType] ?? UI_CONFIG.COLORS.GOLD;
 
   // 1. Баннер сверху
-  const bannerEmbed = new EmbedBuilder().setColor(UI_CONFIG.COLORS.GOLD);
+  const bannerEmbed = new EmbedBuilder().setColor(color);
   if (bannerImage) bannerEmbed.setImage(bannerImage);
   embeds.push(bannerEmbed);
 
-  // 2–10. 5 мест: каждый блок = [иконка места + текст] + [разделитель] (кроме последнего)
+  // 2–6. 5 мест: каждый блок = иконка + текст + разделитель
+  let rosters: Record<string, { userId: string; winsInTeam: number }[]> = {};
+  if (eventType === 'team_fight') {
+    const teamNames = users.map((u) => u.teamName).filter((t): t is string => !!t);
+    rosters = await getTeamFightRosters(serverId, teamNames);
+  }
+
   for (let i = 0; i < TOP_PLACES; i++) {
     const user = users[i];
-    const text = getPlaceText(i, user?.userId, user?.winsCount);
+    const roster = user?.teamName ? rosters[user.teamName] : undefined;
+    const text = getPlaceText(i, user?.userId, user?.winsCount, user?.teamName, roster);
     const icon = PLACE_ICONS[i] ?? PLACE_ICONS[0];
 
     embeds.push(
       new EmbedBuilder()
         .setThumbnail(icon)
-        .setDescription(`# ${text}`)
-        .setColor(UI_CONFIG.COLORS.GOLD),
+        .setDescription(text)
+        .setImage(RATING_DIVIDER_IMAGE)
+        .setColor(color),
     );
-
-    if (i < TOP_PLACES - 1) {
-      embeds.push(
-        new EmbedBuilder()
-          .setImage(RATING_DIVIDER_IMAGE)
-          .setColor(UI_CONFIG.COLORS.GOLD),
-      );
-    }
   }
 
   return embeds;

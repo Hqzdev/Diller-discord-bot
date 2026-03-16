@@ -4,6 +4,7 @@ import {
   Interaction,
   ModalBuilder,
   ModalSubmitInteraction,
+  StringSelectMenuBuilder,
   StringSelectMenuInteraction,
   TextInputBuilder,
   TextInputStyle,
@@ -26,9 +27,10 @@ import { handleDiceRoot, handleBlindRoot, handleDuelRoot, handleTugRoot, handleI
 // Game button/modal handlers
 import { handleInterventionBetModal, handleInterventionButton, handleInterventionPvPBetModal } from '../games/intervention';
 import { handleBlindButton, handleBlindRaiseSubmit } from '../games/blind';
+import { handleDicePokerButton, handleDicePokerRaiseModal, handleDicePokerRerollSelect } from '../games/dicePoker';
 import { handleDuelButton, handleDuelBetModal } from '../games/duel';
 import { handleTugButton } from '../games/tug';
-import { handleGamesChannelButton, handleGamesChannelDiceModal, handleGamesChannelDuelModal, handleGamesChannelInterventionModal, handleGamesChannelCreateTableModal, handleGamesChannelJoinTable } from '../games/gamesChannelPanel';
+import { handleGamesChannelButton, handleGamesChannelDiceModal, handleGamesChannelDuelModal, handleGamesChannelInterventionModal, handleGamesChannelCreateTableGameSelect, handleGamesChannelCreateTableSeatsSelect, handleGamesChannelJoinTable } from '../games/gamesChannelPanel';
 import { handleShop, handleShopButton } from '../services/shop';
 import {
   handleEventRoot,
@@ -36,6 +38,10 @@ import {
   handleEventButton,
   handleBroadcastSelectMenu,
   handleArenaSignUpButton,
+  handleArenaSignUpRoleButton,
+  handleArenaSignUpTeamSelect,
+  handleArenaSignUpLeaderModal,
+  handleArenaSignUpMemberModal,
   handleArenaAdminAddExpenseModal,
   handleArenaCreateEventButton,
   handleArenaUnsignButton,
@@ -49,6 +55,7 @@ import {
   handleArenaAdminExportExcel,
   handleArenaAdminEditList,
   handleArenaCreateSelect,
+  handleArenaCreateTeamSizeSelect,
   handleArenaBetSelect,
   handleArenaAdminRemoveParticipantSelect,
   handleArenaSignUpModal,
@@ -61,7 +68,7 @@ import { handleCurrencyRoot } from '../commands/currency';
 import { showPokerBetModal, handlePokerBetModal } from '../games/poker';
 import { handleDiceStakeModal } from '../games/diceStakeModal';
 import * as diceModule from '../games/dice';
-import { handleDicePvPAccept, handleDicePvPDecline, handleDicePvPRoll, handleDicePvPCategory } from '../games/dicePvP';
+import { handleDicePvPAccept, handleDicePvPDecline, handleDicePvPRoll, handleDicePvPCategory, handleDiceMultiRoll } from '../games/dicePvP';
 import { handleTableButton, handleTableGameSelect } from '../commands/table';
 import {
   handleTicketsWithdraw,
@@ -75,7 +82,17 @@ import {
   handleTicketsStakesSelect,
 } from '../services/tickets';
 
+const processedInteractionIds = new Set<string>();
+const DEDUP_TTL_MS = 5000;
+
 export async function onInteractionCreate(interaction: Interaction) {
+  const id = interaction.id;
+  if (processedInteractionIds.has(id)) {
+    return;
+  }
+  processedInteractionIds.add(id);
+  setTimeout(() => processedInteractionIds.delete(id), DEDUP_TTL_MS);
+
   const kind = interaction.isChatInputCommand() ? `command:${interaction.commandName}`
     : interaction.isButton() ? `button:${interaction.customId.slice(0, 30)}`
     : interaction.isModalSubmit() ? `modal:${interaction.customId}`
@@ -86,16 +103,22 @@ export async function onInteractionCreate(interaction: Interaction) {
   if (interaction.isButton() && interaction.guild) {
     const cid = interaction.customId;
     if (cid === 'gamesChannel:createTable') {
-      const row1 = new ActionRowBuilder<TextInputBuilder>().addComponents(
-        new TextInputBuilder().setCustomId('game').setLabel('Игра').setStyle(TextInputStyle.Short)
-          .setPlaceholder('dice, blind, duel или intervention').setRequired(true),
-      );
-      const row2 = new ActionRowBuilder<TextInputBuilder>().addComponents(
-        new TextInputBuilder().setCustomId('seats').setLabel('Мест за столом (2–6)').setStyle(TextInputStyle.Short)
-          .setPlaceholder('4').setRequired(true),
-      );
-      const modal = new ModalBuilder().setCustomId('gamesChannel:createTableModal').setTitle('Создать стол').addComponents(row1, row2);
-      return interaction.showModal(modal);
+      const select = new StringSelectMenuBuilder()
+        .setCustomId('gamesChannel:createTableGameSelect')
+        .setPlaceholder('Выберите игру')
+        .addOptions(
+          { label: 'Кости', value: 'dice', emoji: '🎲' },
+          { label: 'Покер на кубиках', value: 'dicepoker', emoji: '🎲' },
+          { label: 'Покер', value: 'blind', emoji: '🃏' },
+          { label: 'Дуэль', value: 'duel', emoji: '⚔️' },
+          { label: 'Интервенция 21.5', value: 'intervention', emoji: '🃏' },
+        );
+      const row = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
+      return interaction.reply({
+        content: '**Создать стол** — выберите игру:',
+        components: [row],
+        flags: MessageFlags.Ephemeral,
+      });
     }
     if (cid === 'poker:bet') return showPokerBetModal(interaction);
     if (cid.startsWith('arena:adminAddExpense:')) {
@@ -290,6 +313,8 @@ async function handleSlashCommand(interaction: any) {
 // ─── Button router ───
 
 async function handleButton(interaction: ButtonInteraction) {
+  if (interaction.replied || interaction.deferred) return;
+
   const { customId } = interaction;
 
   if (customId.startsWith('settings:')) {
@@ -311,9 +336,17 @@ async function handleButton(interaction: ButtonInteraction) {
   if (customId === 'dice:accept') return handleDicePvPAccept(interaction);
   if (customId === 'dice:decline') return handleDicePvPDecline(interaction);
   if (customId === 'dice:roll') return handleDicePvPRoll(interaction);
+  if (customId === 'diceMulti:roll') return handleDiceMultiRoll(interaction);
 
   if (customId.startsWith('blind:')) {
+    const action = customId.replace('blind:', '').split(':')[0];
+    if (['check', 'call', 'fold'].includes(action)) {
+      await interaction.deferUpdate().catch(() => {});
+    }
     return handleBlindButton(interaction);
+  }
+  if (customId.startsWith('dicePoker:')) {
+    return handleDicePokerButton(interaction);
   }
 
   if (customId.startsWith('duel:')) {
@@ -336,6 +369,7 @@ async function handleButton(interaction: ButtonInteraction) {
 
   if (customId === 'arena:createEvent') return handleArenaCreateEventButton(interaction);
   if (customId.startsWith('arena:signUp:')) return handleArenaSignUpButton(interaction);
+  if (customId.startsWith('arena:signUpRole:')) return handleArenaSignUpRoleButton(interaction);
   if (customId.startsWith('arena:unsign:')) return handleArenaUnsignButton(interaction);
   if (customId.startsWith('arena:adminStart:')) return handleArenaAdminStart(interaction);
   if (customId.startsWith('arena:adminComplete:')) return handleArenaAdminComplete(interaction);
@@ -367,6 +401,8 @@ async function handleButton(interaction: ButtonInteraction) {
 // ─── Modal router ───
 
 async function handleModal(interaction: ModalSubmitInteraction) {
+  if (interaction.replied || interaction.deferred) return;
+
   const { customId } = interaction;
 
   if (customId === 'settings:channelsModal') {
@@ -414,8 +450,13 @@ async function handleModal(interaction: ModalSubmitInteraction) {
   if (customId === 'gamesChannel:interventionModal') {
     return handleGamesChannelInterventionModal(interaction);
   }
-  if (customId === 'gamesChannel:createTableModal') {
-    return handleGamesChannelCreateTableModal(interaction);
+  if (customId.startsWith('gamesChannel:createTableStakeModal:blind:')) {
+    const { handleGamesChannelCreateTableStakeModal } = await import('../games/gamesChannelPanel');
+    return handleGamesChannelCreateTableStakeModal(interaction);
+  }
+  if (customId.startsWith('gamesChannel:startTableStake:')) {
+    const { handleGamesChannelStartTableStakeModal } = await import('../games/gamesChannelPanel');
+    return handleGamesChannelStartTableStakeModal(interaction);
   }
   if (customId === 'intervention:betModal') {
     return handleInterventionBetModal(interaction);
@@ -423,6 +464,7 @@ async function handleModal(interaction: ModalSubmitInteraction) {
   if (customId.startsWith('interventionPvP:betModal')) {
     return handleInterventionPvPBetModal(interaction);
   }
+  if (customId === 'dicePoker:raiseModal') return handleDicePokerRaiseModal(interaction);
   if (customId === 'blind:raiseModal') {
     return handleBlindRaiseSubmit(interaction);
   }
@@ -437,6 +479,8 @@ async function handleModal(interaction: ModalSubmitInteraction) {
   }
   if (customId.startsWith('event:createArenaModal:')) return handleEventCreateArenaModal(interaction);
   if (customId.startsWith('arena:signUpModal:')) return handleArenaSignUpModal(interaction);
+  if (customId.startsWith('arena:signUpLeaderModal:')) return handleArenaSignUpLeaderModal(interaction);
+  if (customId.startsWith('arena:signUpMemberModal:')) return handleArenaSignUpMemberModal(interaction);
   if (customId.startsWith('arena:betModal:')) return handleArenaBetModal(interaction);
   if (customId.startsWith('arena:adminAddPrizeModal:')) return handleArenaAdminAddPrizeModal(interaction);
   if (customId.startsWith('arena:adminAddExpenseModal:')) return handleArenaAdminAddExpenseModal(interaction);
@@ -452,6 +496,8 @@ async function handleModal(interaction: ModalSubmitInteraction) {
 // ─── Select menu router ───
 
 async function handleSelect(interaction: StringSelectMenuInteraction) {
+  if (interaction.replied || interaction.deferred) return;
+
   const { customId } = interaction;
 
   if (customId === 'settings:gamesSelect') {
@@ -463,8 +509,10 @@ async function handleSelect(interaction: StringSelectMenuInteraction) {
 
   if (customId === 'event:broadcastSelect') return handleBroadcastSelectMenu(interaction);
   if (customId === 'arena:createSelect') return handleArenaCreateSelect(interaction);
+  if (customId.startsWith('arena:createTeamSizeSelect:')) return handleArenaCreateTeamSizeSelect(interaction);
   if (customId.startsWith('arena:betSelect:')) return handleArenaBetSelect(interaction);
   if (customId.startsWith('arena:adminRemoveParticipant:')) return handleArenaAdminRemoveParticipantSelect(interaction);
+  if (customId.startsWith('arena:signUpTeamSelect:')) return handleArenaSignUpTeamSelect(interaction);
 
   if (customId === 'stats:gameSelect') {
     return handleStatsSelect(interaction);
@@ -477,6 +525,19 @@ async function handleSelect(interaction: StringSelectMenuInteraction) {
 
   if (customId === 'gamesChannel:joinTable') {
     return handleGamesChannelJoinTable(interaction);
+  }
+  if (customId === 'gamesChannel:createTableGameSelect') {
+    return handleGamesChannelCreateTableGameSelect(interaction);
+  }
+  if (customId.startsWith('gamesChannel:createTableSeats:')) {
+    return handleGamesChannelCreateTableSeatsSelect(interaction);
+  }
+  if (customId.startsWith('gamesChannel:createTableStakeSelect:')) {
+    const { handleGamesChannelCreateTableStakeSelect } = await import('../games/gamesChannelPanel');
+    return handleGamesChannelCreateTableStakeSelect(interaction);
+  }
+  if (customId.startsWith('dicePoker:rerollSelect:')) {
+    return handleDicePokerRerollSelect(interaction);
   }
 
   return interaction.reply({

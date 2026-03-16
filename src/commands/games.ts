@@ -38,7 +38,7 @@ export async function handleDiceRoot(interaction: ChatInputCommandInteraction) {
         flags: MessageFlags.Ephemeral,
       });
     }
-    if (myProfile.balance < stake) {
+    if (myProfile.balance < BigInt(stake)) {
       return interaction.reply({
         content: `Недостаточно средств. Баланс: ${myProfile.balance}.`,
         flags: MessageFlags.Ephemeral,
@@ -160,13 +160,13 @@ export async function handleInterventionRoot(interaction: ChatInputCommandIntera
         flags: MessageFlags.Ephemeral,
       });
     }
-    if (myProfile.balance < stakeOpt) {
+    if (myProfile.balance < BigInt(stakeOpt)) {
       return interaction.reply({
         content: `Недостаточно средств. Баланс: ${myProfile.balance}.`,
         flags: MessageFlags.Ephemeral,
       });
     }
-    if (oppProfile.balance < stakeOpt) {
+    if (oppProfile.balance < BigInt(stakeOpt)) {
       return interaction.reply({
         content: `У оппонента недостаточно средств.`,
         flags: MessageFlags.Ephemeral,

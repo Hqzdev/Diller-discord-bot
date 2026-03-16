@@ -26,7 +26,7 @@ export async function getOrCreateProfile(serverId: string, userId: string) {
     data: {
       userId,
       serverId,
-      balance: config.startBalance,
+      balance: BigInt(config.startBalance),
     },
   });
 
@@ -46,15 +46,20 @@ export async function adjustBalance(options: {
 
   const profile = await getOrCreateProfile(serverId, userId);
 
-  const updateData: any = {
-    balance: profile.balance + delta,
+  const deltaBig = BigInt(Math.floor(delta));
+  const balance = BigInt(Number(profile.balance) || 0);
+  const totalWon = BigInt(Number(profile.totalWon ?? 0) || 0);
+  const totalLost = BigInt(Number(profile.totalLost ?? 0) || 0);
+
+  const updateData: Record<string, unknown> = {
+    balance: balance + deltaBig,
   };
 
   // Обновляем totalWon / totalLost
   if (delta > 0 && (reason.endsWith('_payout') || reason.endsWith('_win') || reason === 'blind_win' || reason === 'duel_win')) {
-    updateData.totalWon = profile.totalWon + delta;
-  } else if (delta < 0 && (reason.endsWith('_bet') || reason === 'blind_ante' || reason === 'blind_raise' || reason === 'duel_bet')) {
-    updateData.totalLost = profile.totalLost + Math.abs(delta);
+    updateData.totalWon = totalWon + deltaBig;
+  } else if (delta < 0 && (reason.endsWith('_bet') || reason === 'blind_ante' || reason === 'blind_buyin' || reason === 'blind_raise' || reason === 'duel_bet')) {
+    updateData.totalLost = totalLost + BigInt(Math.floor(Math.abs(delta)));
   }
 
   const updated = await prisma.userProfile.update({
@@ -73,13 +78,13 @@ export async function adjustBalance(options: {
 
   // Лог изменения баланса в лог-канал (не блокируем)
   import('./logs').then(logs => {
-    logs.logBalanceChange({ serverId, userId, delta, reason, newBalance: updated.balance }).catch(() => {});
+    logs.logBalanceChange({ serverId, userId, delta, reason, newBalance: Number(updated.balance) }).catch(() => {});
   }).catch(() => {});
 
   return updated;
 }
 
-export async function getBalance(serverId: string, userId: string) {
+export async function getBalance(serverId: string, userId: string): Promise<bigint> {
   const profile = await getOrCreateProfile(serverId, userId);
   return profile.balance;
 }
@@ -99,10 +104,11 @@ export async function claimDaily(serverId: string, userId: string) {
     };
   }
 
+  const balance = typeof profile.balance === 'bigint' ? profile.balance : BigInt(profile.balance);
   const updated = await prisma.userProfile.update({
     where: { userId_serverId: { userId, serverId } },
     data: {
-      balance: profile.balance + config.dailyBonus,
+      balance: balance + BigInt(config.dailyBonus),
       lastDailyAt: now,
     },
   });
@@ -169,12 +175,24 @@ export async function getBattleWinsCount(serverId: string, userId: string): Prom
 /** Форматы арены для рейтинга (белый флаг, командный, похоронный) */
 export const ARENA_FIGHT_TYPES = ['white_flag', 'team_fight', 'funeral_fight'] as const;
 
-/** Топ по победам в боях арены (по формату). */
+/** Топ по победам в боях арены (по формату). Для team_fight — по teamName, иначе по userId. */
 export async function getTopByArenaFightWins(
   serverId: string,
   eventType: string,
   limit = 5,
-): Promise<{ userId: string; winsCount: number }[]> {
+): Promise<{ userId?: string; teamName?: string; winsCount: number }[]> {
+  if (eventType === 'team_fight') {
+    const rows = await prisma.arenaFightWin.groupBy({
+      by: ['teamName'],
+      where: { serverId, eventType, teamName: { not: null } },
+      _count: { id: true },
+    });
+    rows.sort((a, b) => (b._count?.id ?? 0) - (a._count?.id ?? 0));
+    return rows.slice(0, limit).map((r) => ({
+      teamName: r.teamName ?? undefined,
+      winsCount: r._count?.id ?? 0,
+    }));
+  }
   const rows = await prisma.arenaFightWin.groupBy({
     by: ['userId'],
     where: { serverId, eventType },
@@ -185,6 +203,48 @@ export async function getTopByArenaFightWins(
     userId: r.userId,
     winsCount: r._count?.id ?? 0,
   }));
+}
+
+/** Для team_fight: состав команд. Игрок приписан к команде, где у него больше побед. */
+export async function getTeamFightRosters(
+  serverId: string,
+  teamNames: string[],
+): Promise<Record<string, { userId: string; winsInTeam: number }[]>> {
+  if (teamNames.length === 0) return {};
+  const all = await prisma.arenaFightWin.findMany({
+    where: { serverId, eventType: 'team_fight', teamName: { not: null, in: teamNames } },
+    select: { userId: true, teamName: true },
+  });
+  const winsByUserAndTeam = new Map<string, Map<string, number>>();
+  for (const r of all) {
+    const team = r.teamName ?? '';
+    if (!team) continue;
+    let userMap = winsByUserAndTeam.get(r.userId);
+    if (!userMap) {
+      userMap = new Map();
+      winsByUserAndTeam.set(r.userId, userMap);
+    }
+    userMap.set(team, (userMap.get(team) ?? 0) + 1);
+  }
+  const roster: Record<string, { userId: string; winsInTeam: number }[]> = {};
+  for (const team of teamNames) roster[team] = [];
+  for (const [userId, teamWins] of winsByUserAndTeam) {
+    let bestTeam = '';
+    let bestWins = 0;
+    for (const [team, wins] of teamWins) {
+      if (wins > bestWins || (wins === bestWins && team.localeCompare(bestTeam) < 0)) {
+        bestWins = wins;
+        bestTeam = team;
+      }
+    }
+    if (bestTeam && roster[bestTeam]) {
+      roster[bestTeam].push({ userId, winsInTeam: bestWins });
+    }
+  }
+  for (const team of teamNames) {
+    roster[team].sort((a, b) => b.winsInTeam - a.winsInTeam);
+  }
+  return roster;
 }
 
 /** Статистика игр пользователя из BetLog: количество игр, побед, поражений, винрейт. */

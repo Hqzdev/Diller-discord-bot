@@ -32,6 +32,11 @@ const HEADERS = [
   'Взнос',
   'Всего в фонде',
   'Расходы',
+  'Проигрышные ставки',
+  'Сгоревшие ставки',
+  'Комиссия',
+  'К выплате',
+  'Доход бизнеса',
 ];
 
 export type EventExportRow = {
@@ -43,6 +48,11 @@ export type EventExportRow = {
   entryFee: number | null;
   totalPool: number;
   totalExpenses: number;
+  losingBetsTotal?: number;
+  burnedBetsTotal?: number;
+  commission?: number;
+  totalPayout?: number;
+  businessIncome?: number;
 };
 
 /** Добавить мероприятие в дневной файл (создаёт или дополняет). */
@@ -51,6 +61,12 @@ export function appendEventToDailyFile(serverId: string, ev: EventExportRow): st
     const filePath = getDailyFilePath(serverId);
     const totalPool = ev.totalPool;
     const rows: Record<string, string | number>[] = [];
+
+    const losingBets = ev.losingBetsTotal ?? 0;
+    const burnedBets = ev.burnedBetsTotal ?? 0;
+    const commission = ev.commission ?? 0;
+    const totalPayout = ev.totalPayout ?? 0;
+    const businessIncome = ev.businessIncome ?? 0;
 
     for (const p of ev.participants) {
       rows.push({
@@ -68,10 +84,20 @@ export function appendEventToDailyFile(serverId: string, ev: EventExportRow): st
         'Взнос': p.paidAmount,
         'Всего в фонде': totalPool,
         'Расходы': ev.totalExpenses,
+        'Проигрышные ставки': losingBets,
+        'Сгоревшие ставки': burnedBets,
+        'Комиссия': commission,
+        'К выплате': totalPayout,
+        'Доход бизнеса': businessIncome,
       });
     }
 
     if (rows.length === 0) {
+      const losingBets = ev.losingBetsTotal ?? 0;
+      const burnedBets = ev.burnedBetsTotal ?? 0;
+      const commission = ev.commission ?? 0;
+      const totalPayout = ev.totalPayout ?? 0;
+      const businessIncome = ev.businessIncome ?? 0;
       rows.push({
         ID: ev.id,
         'Название': ev.title,
@@ -84,9 +110,14 @@ export function appendEventToDailyFile(serverId: string, ev: EventExportRow): st
         'Броня': '—',
         'Оружие': '—',
         'Прайм тайм': '—',
-        'Взнос': ev.entryFee ?? 0,
+        'Взнос': ev.entryFee != null ? Number(ev.entryFee) : 0,
         'Всего в фонде': totalPool,
         'Расходы': ev.totalExpenses,
+        'Проигрышные ставки': losingBets,
+        'Сгоревшие ставки': burnedBets,
+        'Комиссия': commission,
+        'К выплате': totalPayout,
+        'Доход бизнеса': businessIncome,
       });
     }
 
@@ -98,6 +129,7 @@ export function appendEventToDailyFile(serverId: string, ev: EventExportRow): st
       wb = XLSX.readFile(filePath);
       const sheetName = wb.SheetNames[0] ?? 'Мероприятия';
       sheet = wb.Sheets[sheetName];
+      XLSX.utils.sheet_add_aoa(sheet, [HEADERS], { origin: 'A1' });
       const range = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1');
       origin = XLSX.utils.encode_cell({ r: range.e.r + 1, c: 0 });
     } else {

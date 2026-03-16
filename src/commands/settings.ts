@@ -96,6 +96,10 @@ export async function handleSettingsRoot(interaction: ChatInputCommandInteractio
       .setCustomId('settings:access')
       .setLabel('Доступ')
       .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('settings:clean')
+      .setLabel('Очистить канал')
+      .setStyle(ButtonStyle.Danger),
   );
 
   return interaction.reply({
@@ -399,7 +403,8 @@ export async function handleSettingsButton(interaction: ButtonInteraction) {
         .setMaxValues(7)
         .addOptions(
           { label: 'Кости', value: 'dice' },
-          { label: 'Слепая ставка', value: 'blind' },
+          { label: 'Покер', value: 'blind' },
+          { label: 'Покер на кубиках', value: 'dicepoker' },
           { label: 'Дуэль', value: 'duel' },
           { label: 'Перетягивание каната', value: 'tug' },
           { label: 'Интервенция 21.5', value: 'intervention' },

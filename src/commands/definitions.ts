@@ -30,7 +30,7 @@ export const commands = {
     ),
   blind: new SlashCommandBuilder()
     .setName('blind')
-    .setDescription('Слепая ставка'),
+    .setDescription('Покер'),
   duel: new SlashCommandBuilder()
     .setName('duel')
     .setDescription('Дуэль 1 на 1')

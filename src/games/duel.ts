@@ -16,6 +16,7 @@ import { ensureServerConfig, getServerConfig } from '../config/serverConfigServi
 import { getOrCreateProfile, adjustBalance, calculatePayout, getVipMultiplier } from '../services/economy';
 import { logBet } from '../services/logs';
 import { setSession, getSession, deleteSession } from '../services/sessions';
+import { redis } from '../db/redis';
 
 // Колода игрока: карты 1–10. Сохраняется в Redis, уменьшается после каждого хода.
 interface DuelSession {
@@ -179,10 +180,10 @@ export async function handleDuelBetModal(interaction: ModalSubmitInteraction) {
   const ap = await getOrCreateProfile(serverId, attackerId);
   const op = await getOrCreateProfile(serverId, opponentId);
 
-  if (ap.balance < betAmount) {
+  if (ap.balance < BigInt(betAmount)) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} У вызывающего недостаточно средств.`, flags: MessageFlags.Ephemeral });
   }
-  if (op.balance < betAmount) {
+  if (op.balance < BigInt(betAmount)) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} У оппонента недостаточно средств.`, flags: MessageFlags.Ephemeral });
   }
 
@@ -323,4 +324,88 @@ async function handleDuelDraw(
   );
 
   return interaction.update({ embeds: [embed], components: [row] });
+}
+
+/** Запуск Дуэли из лобби: 2 игрока — сразу 1v1; >2 — очередь (2 играют, остальные ждут). */
+export async function startDuelFromLobby(
+  thread: import('discord.js').ThreadChannel,
+  lobby: { serverId: string; hostId: string; memberIds: string[] },
+  minBet: number,
+): Promise<{ ok: boolean; error?: string }> {
+  const serverId = lobby.serverId;
+  let [attackerId, opponentId] = lobby.memberIds;
+
+  if (lobby.memberIds.length > 2) {
+    const shuffled = [...lobby.memberIds].sort(() => Math.random() - 0.5);
+    if (shuffled.length % 2 === 1) {
+      const oddOne = shuffled.pop()!;
+      const randomPartner = shuffled[crypto.randomInt(0, shuffled.length)];
+      const pair = [oddOne, randomPartner];
+      const rest = shuffled.filter((id) => id !== randomPartner);
+      attackerId = pair[0];
+      opponentId = pair[1];
+      await saveDuelQueue(serverId, thread.id, rest);
+    } else {
+      attackerId = shuffled[0];
+      opponentId = shuffled[1];
+      const rest = shuffled.slice(2);
+      if (rest.length > 0) await saveDuelQueue(serverId, thread.id, rest);
+    }
+  }
+
+  const ap = await getOrCreateProfile(serverId, attackerId);
+  const op = await getOrCreateProfile(serverId, opponentId);
+  if (ap.balance < BigInt(minBet) || op.balance < BigInt(minBet)) {
+    return { ok: false, error: `Недостаточно средств. Нужно ${minBet} септимов с каждого.` };
+  }
+
+  await adjustBalance({ serverId, userId: attackerId, delta: -minBet, reason: 'duel_bet' });
+  await adjustBalance({ serverId, userId: opponentId, delta: -minBet, reason: 'duel_bet' });
+
+  const attackerMember = await thread.guild?.members.fetch(attackerId).catch(() => null);
+  const opponentMember = await thread.guild?.members.fetch(opponentId).catch(() => null);
+  const key = duelKey(serverId, attackerId, opponentId);
+  const session: DuelSession = {
+    attackerId,
+    opponentId,
+    betAmount: minBet,
+    seed: crypto.randomUUID(),
+    attackerDeck: freshDeck(),
+    opponentDeck: freshDeck(),
+    attackerScore: 0,
+    opponentScore: 0,
+    round: 1,
+    maxRounds: 3,
+    phase: 'playing',
+    attackerRoleIds: attackerMember?.roles.cache.map((r) => r.id) ?? [],
+    opponentRoleIds: opponentMember?.roles.cache.map((r) => r.id) ?? [],
+  };
+  await setSession(key, session);
+
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.DUEL} Дуэль — Раунд 1/3`)
+    .setDescription(
+      `Ставка: **${minBet}** септимов с каждого (банк: **${minBet * 2}**)\n` +
+        `<@${attackerId}> 🆚 <@${opponentId}>\n\n` +
+        `Счёт: **0** : **0**\n\n` +
+        '**Тянуть карту** — тянем и сравниваем.',
+    )
+    .setColor(UI_CONFIG.COLORS.DUEL);
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`duel:draw:${attackerId}:${opponentId}`)
+      .setLabel('Тянуть карту')
+      .setStyle(ButtonStyle.Primary),
+  );
+
+  await thread.send({ embeds: [embed], components: [row] });
+  return { ok: true };
+}
+
+function duelQueueKey(serverId: string, threadId: string) {
+  return `duelQueue:${serverId}:${threadId}`;
+}
+async function saveDuelQueue(serverId: string, threadId: string, memberIds: string[]) {
+  await redis.set(duelQueueKey(serverId, threadId), JSON.stringify(memberIds), 'EX', 3600);
 }

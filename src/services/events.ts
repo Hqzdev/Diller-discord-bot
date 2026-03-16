@@ -20,7 +20,7 @@ import { formatTamrielDate } from '../utils/tamrielDate';
 
 export const EVENT_TYPES: Record<string, { label: string; emoji: string; color: number }> = {
   dice_night:   { label: 'Ночь костей',          emoji: '🎲', color: UI_CONFIG.COLORS.DICE },
-  blind_tourney:{ label: 'Турнир «Слепая ставка»', emoji: '🃏', color: UI_CONFIG.COLORS.BLIND },
+  blind_tourney:{ label: 'Турнир «Покер»', emoji: '🃏', color: UI_CONFIG.COLORS.BLIND },
   duel_tourney: { label: 'Турнир дуэлей',         emoji: '⚔️', color: UI_CONFIG.COLORS.DUEL },
   tug_battle:   { label: 'Битва «Перетягивание»',  emoji: '🪢', color: UI_CONFIG.COLORS.TUG },
   intervention: { label: 'Марафон «Интервенция»',  emoji: '🃏', color: UI_CONFIG.COLORS.INTERVENTION },
@@ -210,10 +210,10 @@ export const BROADCAST_TEMPLATES: Record<string, {
       .setTimestamp(),
   },
   blind_tournament: {
-    label: 'Турнир «Слепая ставка»',
+    label: 'Турнир «Покер»',
     emoji: '🃏',
     build: () => new EmbedBuilder()
-      .setTitle('🃏 ТУРНИР «СЛЕПАЯ СТАВКА»')
+      .setTitle('🃏 ТУРНИР «Покер»')
       .setDescription(
         '**Блеф решает всё!**\n\n' +
           'Каждому - одна скрытая карта. Ставки, блеф, вскрытие.\n' +
@@ -291,7 +291,7 @@ export const BROADCAST_TEMPLATES: Record<string, {
       .setTitle('🎉 ИГРОВЫЕ ВЫХОДНЫЕ')
       .setDescription(
         '**Этот уик-энд - особенный!**\n\n' +
-          '🎲 Кости | 🃏 Слепая ставка | ⚔️ Дуэли\n' +
+          '🎲 Кости | 🃏 Покер | ⚔️ Дуэли\n' +
           '🪢 Перетягивание | 🃏 Интервенция\n\n' +
           'Все игры активны, множители увеличены!\n' +
           'Заходите, играйте и выигрывайте! 💰',
@@ -302,6 +302,11 @@ export const BROADCAST_TEMPLATES: Record<string, {
 };
 
 // ─── CRUD для событий ───
+
+/** Преобразование entryFee (bigint | number | null) в number для арифметики */
+function toEntryFeeNum(ef: bigint | number | null | undefined): number {
+  return ef != null ? Number(ef) : 0;
+}
 
 export async function createEvent(data: {
   serverId: string;
@@ -315,10 +320,17 @@ export async function createEvent(data: {
   maxPlayers?: number;
   entryFee?: number | null;
   coverImageUrl?: string | null;
-  teamSize?: number | null;
+  teamSize?: bigint | null;
   place?: string | null;
 }) {
-  return prisma.event.create({ data });
+  const { entryFee, teamSize, ...rest } = data;
+  return prisma.event.create({
+    data: {
+      ...rest,
+      entryFee: entryFee != null ? BigInt(entryFee) : null,
+      teamSize,
+    },
+  });
 }
 
 /** Эмбед анонса боя/турнира для канала арены (до старта). При передаче participants и prizePoolBonus показывается итоговая призовая сумма и комиссия 10%. */
@@ -327,22 +339,23 @@ export function buildArenaAnnounceEmbed(event: {
   title: string;
   eventType: string;
   scheduledAt: Date;
-  entryFee: number | null;
+  entryFee: bigint | number | null;
   coverImageUrl: string | null;
   participants?: { userId: string }[];
   prizePoolBonus?: number;
 }) {
   const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType, emoji: '🥊' };
   const whenTamriel = formatTamrielDate(event.scheduledAt);
+  const fee = toEntryFeeNum(event.entryFee);
   const fields: { name: string; value: string; inline: boolean }[] = [
     { name: 'Формат', value: meta.label, inline: true },
     { name: 'Когда', value: whenTamriel, inline: true },
-    { name: 'Стартовый взнос', value: `${event.entryFee ?? 0} септимов\n_списывается с баланса при записи_`, inline: true },
+    { name: 'Стартовый взнос', value: `${fee} септимов\n_списывается с баланса при записи_`, inline: true },
   ];
 
   const participants = event.participants ?? [];
   const bonus = event.prizePoolBonus ?? 0;
-  const totalPool = participants.length * (event.entryFee ?? 0) + bonus;
+  const totalPool = participants.length * fee + bonus;
   if (totalPool > 0) {
     const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
     fields.push(
@@ -369,12 +382,13 @@ export function buildArenaStartedEmbed(event: {
   scheduledAt: Date;
   coverImageUrl: string | null;
   participants: { userId: string }[];
-  entryFee: number | null;
+  entryFee: bigint | number | null;
   prizePoolBonus: number;
 }) {
   const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType, emoji: '🥊' };
   const bracketLines = buildBracketLines(event.participants);
-  const totalPool = event.participants.length * (event.entryFee ?? 0) + event.prizePoolBonus;
+  const fee = toEntryFeeNum(event.entryFee);
+  const totalPool = event.participants.length * fee + event.prizePoolBonus;
   const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
   const whenTamriel = formatTamrielDate(event.scheduledAt);
 
@@ -422,11 +436,11 @@ const ARENA_DISCORD_EVENT_TYPES = ['white_flag', 'team_fight', 'funeral_fight', 
 function buildArenaDiscordEventDescription(event: {
   eventType: string;
   scheduledAt: Date;
-  entryFee: number | null;
+  entryFee: bigint | number | null;
 }): string {
   const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType };
   const whenTamriel = formatTamrielDate(event.scheduledAt);
-  const fee = event.entryFee ?? 0;
+  const fee = toEntryFeeNum(event.entryFee);
   return [
     `**Формат:** ${meta.label}`,
     `**Когда:** ${whenTamriel}`,
@@ -442,7 +456,7 @@ async function ensureArenaDiscordScheduledEvent(
     title: string;
     eventType: string;
     scheduledAt: Date;
-    entryFee: number | null;
+    entryFee: bigint | number | null;
     place?: string | null;
     discordScheduledEventId?: string | null;
   },
@@ -488,7 +502,7 @@ async function ensureArenaDiscordScheduledEvent(
 /** Отправить анонс в канал арены или событий. Для типов из ARENA_DISCORD_EVENT_TYPES: только блок Discord-события + кнопки (без эмбеда). */
 export async function sendArenaAnnounce(
   client: Client,
-  event: { id: number; title: string; eventType: string; scheduledAt: Date; entryFee: number | null; coverImageUrl: string | null; serverId: string; place?: string | null; discordScheduledEventId?: string | null },
+  event: { id: number; title: string; eventType: string; scheduledAt: Date; entryFee: bigint | number | null; coverImageUrl: string | null; serverId: string; place?: string | null; discordScheduledEventId?: string | null },
 ): Promise<string | null> {
   const config = await getServerConfig(event.serverId);
   const channelId = getAnnounceChannelId(config as Record<string, unknown>, event.eventType);
@@ -606,6 +620,7 @@ export async function addEventParticipant(eventId: number, data: {
   weaponType?: string | null;
   armorType?: string | null;
   paidAmount: number;
+  teamName?: string | null;
 }) {
   return prisma.eventParticipant.upsert({
     where: {
@@ -619,6 +634,7 @@ export async function addEventParticipant(eventId: number, data: {
       weaponType: data.weaponType,
       armorType: data.armorType,
       paidAmount: data.paidAmount,
+      teamName: data.teamName,
     },
     update: {
       name: data.name,
@@ -626,8 +642,19 @@ export async function addEventParticipant(eventId: number, data: {
       weaponType: data.weaponType,
       armorType: data.armorType,
       paidAmount: data.paidAmount,
+      teamName: data.teamName,
     },
   });
+}
+
+/** Уникальные названия команд для командного боя (из участников с teamName) */
+export async function getEventTeamNames(eventId: number): Promise<string[]> {
+  const participants = await prisma.eventParticipant.findMany({
+    where: { eventId, teamName: { not: null } },
+    select: { teamName: true },
+  });
+  const names = [...new Set(participants.map((p) => p.teamName).filter(Boolean))] as string[];
+  return names.sort();
 }
 
 export async function removeEventParticipant(eventId: number, userId: string) {
@@ -653,6 +680,22 @@ export function buildBracketLines(participants: { userId: string }[]): string[] 
     lines.push(`<@${participants[participants.length - 1].userId}> — ждёт соперника`);
   }
   return lines;
+}
+
+/** Для командного боя: команды с участниками — **Название:** @u1, @u2 */
+export function buildTeamParticipantLines(participants: { userId: string; name?: string | null; teamName?: string | null }[]): string[] {
+  if (participants.length === 0) return [];
+  const byTeam = new Map<string, { userId: string; name?: string | null }[]>();
+  for (const p of participants) {
+    const team = p.teamName?.trim() || 'Без команды';
+    if (!byTeam.has(team)) byTeam.set(team, []);
+    byTeam.get(team)!.push({ userId: p.userId, name: p.name });
+  }
+  return Array.from(byTeam.entries()).map(([team, members]) => {
+    const mentions = members.map((m) => `<@${m.userId}>`).join(', ');
+    const count = members.length;
+    return `**${team}** (${count} чел.): ${mentions}`;
+  });
 }
 
 // ─── Сетка турнира (bracketState) ───
@@ -723,36 +766,54 @@ const STATUS_LABELS: Record<string, string> = {
   cancelled: 'Отменено',
 };
 
-/** Эмбед для ветки админки (раздел 5): название, формат, дата, место, пары, призовой фонд, статус */
+/** Эмбед для ветки админки (раздел 5): название, формат, дата, место, пары/команды, призовой фонд, статус */
 export function buildAdminManagementEmbed(event: {
   id: number;
   title: string;
   eventType: string;
   scheduledAt: Date;
-  entryFee: number | null;
+  entryFee: bigint | number | null;
   prizePoolBonus: number;
-  participants: { userId: string }[];
+  participants: { userId: string; name?: string | null; teamName?: string | null }[];
   status: string;
   place?: string | null;
   totalExpenses?: number;
+  teamSize?: bigint | null;
 }) {
   const meta = ARENA_EVENT_TYPES[event.eventType] ?? { label: event.eventType, emoji: '🥊' };
-  const bracketLines = buildBracketLines(event.participants);
+  const isTeamFight = event.eventType === 'team_fight';
+  const formatLabel = isTeamFight && event.teamSize != null
+    ? `${meta.label} (${event.teamSize} на ${event.teamSize})`
+    : meta.label;
+  const bracketLines = isTeamFight
+    ? buildTeamParticipantLines(event.participants)
+    : buildBracketLines(event.participants);
+  const sectionLabel = isTeamFight ? 'Команды и участники' : 'Турнирная таблица (рейтинг бойцов)';
   const numberedBracket =
     bracketLines.length > 0
       ? bracketLines.map((l, i) => `${i + 1}. ${l}`).join('\n')
-      : '_Пока нет пар_';
-  const prizeFromFees = event.participants.length * (event.entryFee ?? 0);
+      : isTeamFight
+        ? '_Пока нет команд_'
+        : '_Пока нет пар_';
+  const fee = toEntryFeeNum(event.entryFee);
+  const prizeFromFees = event.participants.length * fee;
   const totalPool = prizeFromFees + (event.prizePoolBonus ?? 0);
   const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
   const statusLabel = STATUS_LABELS[event.status] ?? event.status;
 
   let desc =
-    `**Формат турнира:** ${meta.label}\n\n` +
+    `**Формат турнира:** ${formatLabel}\n\n` +
     `**Дата и время события:** <t:${Math.floor(event.scheduledAt.getTime() / 1000)}:F>\n` +
     `**Когда бой:** <t:${Math.floor(event.scheduledAt.getTime() / 1000)}:R>\n\n`;
   if (event.place?.trim()) desc += `**Место события:** ${event.place.trim()}\n\n`;
-  desc += `**Турнирная таблица (рейтинг бойцов):**\n${numberedBracket}\n\n`;
+  desc += `**${sectionLabel}:**\n${numberedBracket}\n\n`;
+  if (isTeamFight && bracketLines.length > 0) {
+    const teamNames = bracketLines.map((l) => {
+      const m = l.match(/^\*\*(.+?)\*\*/);
+      return m ? m[1] : l.split(' — ')[0] ?? l;
+    });
+    desc += `**В рейтинг командного боя записываются названия команд.** Играют: **${teamNames.join('**, **')}**. Указывайте название точно при создании команды.\n\n`;
+  }
   desc += `**Призовой фонд (всего):** ${totalPool} септимов\n`;
   desc += `**Комиссия 10% (в смету):** ${commission} септимов\n`;
   desc += `**На призы:** ${toPrizes} септимов\n`;
@@ -853,22 +914,26 @@ export function buildAdminTournamentCompleteEmbed(eventTitle: string, winner: Pa
     .setTimestamp();
 }
 
-/** Отправить в канал арены сообщение «Бой №N. Победитель: @user» */
+/** Отправить в канал арены сообщение «Бой №N. Победитель: @user» или «команда «X»» */
 export async function postFightResultToArena(
   client: Client,
   serverId: string,
   eventTitle: string,
   fightNumber: number,
   winnerUserId: string,
+  winnerTeamName?: string | null,
 ): Promise<void> {
   const config = await getServerConfig(serverId);
   const arenaChannelId = (config as { arenaChannelId?: string | null })?.arenaChannelId ?? null;
   if (!arenaChannelId) return;
   const channel = await client.channels.fetch(arenaChannelId).catch(() => null) as TextChannel | null;
   if (!channel?.isTextBased()) return;
+  const winnerLabel = winnerTeamName?.trim()
+    ? `команда «${winnerTeamName}» (<@${winnerUserId}>)`
+    : `<@${winnerUserId}>`;
   const embed = new EmbedBuilder()
     .setTitle(`Бой №${fightNumber}`)
-    .setDescription(`**${eventTitle}**\n\nПобедитель: <@${winnerUserId}>`)
+    .setDescription(`**${eventTitle}**\n\nПобедитель: ${winnerLabel}`)
     .setColor(UI_CONFIG.COLORS.EVENT_FIGHT)
     .setTimestamp();
   await channel.send({ embeds: [embed] }).catch(() => {});
@@ -935,6 +1000,16 @@ export async function sendPayoutLogToAccounting(
   if (channel?.isTextBased()) await channel.send({ embeds: [embed] }).catch(() => {});
 }
 
+/** Одна ставка для отображения: кто, на кого, сумма, выиграл/проиграл/сгорела, выплата */
+export type SettlementBetRow = {
+  userId: string;
+  participantName: string;
+  amount: number;
+  won: boolean;
+  payout: number;
+  burned?: boolean; // Похоронный: проигравший поставил и выиграл — ставка сгорела, в бизнес
+};
+
 /** Сформировать эмбед сметы по мероприятию (выдача: Excel, расходы, заработано, список выплат по ставкам) */
 export function buildSettlementEmbed(ev: {
   id: number;
@@ -945,14 +1020,24 @@ export function buildSettlementEmbed(ev: {
   prizePoolBonus: number;
   totalExpenses?: number | null;
   bracketState?: unknown;
+  eventType?: string;
   paidBets?: { userId: string; amount: number; payout: number }[];
+  allBets?: SettlementBetRow[];
+  losingBetsTotal?: number;
+  burnedBetsTotal?: number;
 }) {
-  const entrySum = ev.participants.length * (ev.entryFee ?? 0);
+  const entrySum = ev.participants.length * toEntryFeeNum(ev.entryFee);
   const bonus = ev.prizePoolBonus ?? 0;
   const totalPool = entrySum + bonus;
   const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
   const expenses = ev.totalExpenses ?? 0;
-  const earned = commission - expenses;
+  const paidBets = ev.paidBets ?? [];
+  const betsPayout = paidBets.reduce((s, b) => s + b.payout, 0);
+  const totalPayout = toPrizes + expenses + betsPayout; // Всё, что отдаём: на призы + расходы + выплаты по ставкам
+  const balance = -totalPayout; // Баланс — минус, т.к. отдаём
+  const losingBetsTotal = ev.losingBetsTotal ?? 0;
+  const burnedBetsTotal = ev.burnedBetsTotal ?? 0;
+  const businessIncome = losingBetsTotal + burnedBetsTotal + commission - totalPayout; // Проигрышные + сгоревшие + комиссия − к выплате
 
   let championLabel = '—';
   const state = ev.bracketState as BracketState | null;
@@ -977,17 +1062,26 @@ export function buildSettlementEmbed(ev: {
     `**Призовой фонд (всего):** ${totalPool} септимов\n` +
     `**Комиссия организатора 10%:** ${commission} септимов\n` +
     `**На призы:** ${toPrizes} септимов\n` +
-    `**💸 Расходы по мероприятию:** ${expenses} септимов\n\n` +
-    `**💰 Заработано (комиссия − расходы):** ${earned} септимов\n` +
+    `**💸 Расходы по мероприятию:** ${expenses} септимов\n` +
+    `**Итого к выплате (на призы + расходы + ставки):** ${totalPayout} септимов\n\n` +
+    `**💰 Баланс:** ${balance} септимов _(отдаём призы, расходы и выплаты по ставкам)_\n\n` +
+    `**📊 Доход бизнеса:** ${losingBetsTotal} (проигрышные)${burnedBetsTotal > 0 ? ` + ${burnedBetsTotal} (сгоревшие)` : ''} + ${commission} (комиссия) − ${totalPayout} (к выплате) = **${businessIncome}** септимов\n` +
     `_Выплаты по ставкам на бойцов — с кошельков проигравших, не из призового фонда._`;
 
-  const paidBets = ev.paidBets ?? [];
   if (paidBets.length > 0) {
-    const totalPayout = paidBets.reduce((s, b) => s + b.payout, 0);
     const lines = paidBets.map((b) => `<@${b.userId}> — **${b.payout}** септимов (ставка ${b.amount})`);
-    desc += `\n\n**📋 Список к выплате по ставкам (${totalPayout} септимов):**\n${lines.join('\n')}`;
+    desc += `\n\n**📋 Список к выплате по ставкам (${betsPayout} септимов):**\n${lines.join('\n')}`;
   } else {
     desc += `\n\n**📋 Список к выплате по ставкам:** _нет выигравших_`;
+  }
+
+  const allBets = ev.allBets ?? [];
+  if (allBets.length > 0) {
+    const betLines = allBets.map((b) => {
+      const outcome = b.burned ? `🔥 ставка сгорела (ушла в бизнес)` : b.won ? `✅ выиграл **${b.payout}**` : `❌ проиграл ${b.amount}`;
+      return `<@${b.userId}> — на ${b.participantName}: ${b.amount} септимов → ${outcome}`;
+    });
+    desc += `\n\n**🎲 Ставки игроков:**\n${betLines.join('\n')}`;
   }
 
   const embed = new EmbedBuilder()
@@ -1008,34 +1102,77 @@ export async function runSettlementForEvent(client: Client, eventId: number): Pr
   if (!ev || ev.settlementSent) return false;
 
   const bets = await prisma.eventBet.findMany({
-    where: { eventId, paid: true },
+    where: { eventId },
+    include: { participant: true },
   });
 
-  const paidBets = bets.map((b) => ({
+  const paidBets = bets.filter((b) => b.paid).map((b) => ({
     userId: b.userId,
     amount: b.amount,
     payout: b.amount * 2,
   }));
+
+  const state = ev.bracketState as BracketState | null;
+  let championId: number | null = null;
+  let funeralLoserUserId: string | null = null;
+  if (state?.rounds?.length) {
+    const lastRound = state.rounds[state.rounds.length - 1];
+    championId = lastRound?.length === 1 ? lastRound[0] : null;
+    if (ev.eventType === 'funeral_fight' && championId != null && state.rounds.length >= 2) {
+      const finalPair = state.rounds[state.rounds.length - 2] ?? [];
+      const loserParticipantId = finalPair.find((id) => id !== championId);
+      const loserParticipant = ev.participants.find((p) => p.id === loserParticipantId);
+      funeralLoserUserId = loserParticipant?.userId ?? null;
+    }
+  }
+
+  const allBets: SettlementBetRow[] = [];
+  let losingBetsTotal = 0;
+  let burnedBetsTotal = 0;
+  for (const b of bets) {
+    const won = b.participantId === championId;
+    const isFuneralLoserBurned = ev.eventType === 'funeral_fight' && funeralLoserUserId && b.userId === funeralLoserUserId && won;
+    if (!won) losingBetsTotal += b.amount;
+    if (isFuneralLoserBurned) burnedBetsTotal += b.amount;
+    const rawName = b.participant.name?.trim();
+    const participantName = (rawName && rawName.toLowerCase() !== 'проиграл') ? rawName : `<@${b.participant.userId}>`;
+    allBets.push({
+      userId: b.userId,
+      participantName,
+      amount: b.amount,
+      won: isFuneralLoserBurned ? false : won,
+      payout: isFuneralLoserBurned ? 0 : (won ? b.amount * 2 : 0),
+      burned: isFuneralLoserBurned,
+    });
+  }
 
   const config = await getServerConfig(ev.serverId);
   const accountingChannelId = (config as { accountingChannelId?: string | null })?.accountingChannelId ?? null;
   if (!accountingChannelId) return false;
   const ch = await client.channels.fetch(accountingChannelId).catch(() => null) as TextChannel | null;
   if (!ch?.isTextBased()) return false;
-  const totalPool = ev.participants.length * (ev.entryFee ?? 0) + (ev.prizePoolBonus ?? 0);
-  const { commission } = arenaPrizeBreakdown(totalPool);
+  const totalPool = ev.participants.length * toEntryFeeNum(ev.entryFee) + (ev.prizePoolBonus ?? 0);
+  const { commission, toPrizes } = arenaPrizeBreakdown(totalPool);
   await creditAdminBusinessBalance(ev.serverId, commission);
+
+  const betsPayout = paidBets.reduce((s, b) => s + b.payout, 0);
+  const totalPayout = toPrizes + (ev.totalExpenses ?? 0) + betsPayout;
+  const businessIncome = losingBetsTotal + burnedBetsTotal + commission - totalPayout;
 
   const embed = buildSettlementEmbed({
     id: ev.id,
     title: ev.title,
     completedAt: ev.completedAt,
     participants: ev.participants,
-    entryFee: ev.entryFee,
+    entryFee: ev.entryFee != null ? Number(ev.entryFee) : null,
     prizePoolBonus: ev.prizePoolBonus ?? 0,
     totalExpenses: ev.totalExpenses,
     bracketState: ev.bracketState,
+    eventType: ev.eventType,
     paidBets,
+    allBets,
+    losingBetsTotal,
+    burnedBetsTotal,
   });
 
   const { appendEventToDailyFile } = await import('./excelExport');
@@ -1052,9 +1189,14 @@ export async function runSettlementForEvent(client: Client, eventId: number): Pr
       primeTime: p.primeTime,
       paidAmount: p.paidAmount ?? 0,
     })),
-    entryFee: ev.entryFee,
+    entryFee: ev.entryFee != null ? Number(ev.entryFee) : null,
     totalPool,
     totalExpenses: ev.totalExpenses,
+    losingBetsTotal,
+    burnedBetsTotal,
+    commission,
+    totalPayout,
+    businessIncome,
   });
 
   const exportRow = new ActionRowBuilder<ButtonBuilder>().addComponents(

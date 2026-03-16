@@ -160,7 +160,7 @@ export async function handleTugEventJoin(interaction: ButtonInteraction) {
   if (betAmount < config.minBet || betAmount > config.maxBet) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Ставка ивента ${betAmount} вне лимитов сервера (${config.minBet}–${config.maxBet}).`, flags: MessageFlags.Ephemeral });
   }
-  if (profile.balance < betAmount) {
+  if (profile.balance < BigInt(betAmount)) {
     return interaction.reply({ content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Нужно **${betAmount}** септимов, баланс: ${profile.balance}.`, flags: MessageFlags.Ephemeral });
   }
   const limitCheck = await checkBetPerMinuteLimit(serverId, userId);

@@ -48,22 +48,28 @@ const LOBBY_INACTIVITY_ARCHIVE_MS = 3 * 60 * 1000;
 
 const GAME_LABELS: Record<string, string> = {
   dice: 'Кости',
-  blind: 'Слепая ставка',
+  dicepoker: 'Покер на кубиках',
+  blind: 'Покер',
   duel: 'Дуэль',
   intervention: 'Интервенция 21.5',
 };
 
-/** По названию ветки определить игру и кол-во мест (для подхвата существующих веток). */
-function parseTableThreadName(name: string): { gameType: LobbyTable['gameType']; seats: number } {
+/** По названию ветки определить игру, кол-во мест и банк (для подхвата существующих веток). */
+function parseTableThreadName(name: string): { gameType: LobbyTable['gameType']; seats: number; stake?: number } {
   const gameType: LobbyTable['gameType'] = 'dice';
   let seats = 6;
-  if (/Кости|dice/i.test(name)) return { gameType: 'dice', seats };
-  if (/Слепая|blind/i.test(name)) return { gameType: 'blind', seats };
-  if (/Дуэль|duel/i.test(name)) return { gameType: 'duel', seats };
-  if (/Интервенция|intervention/i.test(name)) return { gameType: 'intervention', seats };
+  let stake: number | undefined;
+  // Парсим банк: «Покер — 2000 — 1/6» или «Покер на кубиках — 2000 — 1/6»
+  const stakeMatch = name.match(/—\s*(\d+)\s*—\s*\d+\/\d+/);
+  if (stakeMatch) stake = parseInt(stakeMatch[1], 10);
+  if (/Покер на кубиках|dicepoker/i.test(name)) return { gameType: 'dicepoker', seats, stake };
+  if (/Покер|Слепая|blind/i.test(name)) return { gameType: 'blind', seats, stake };
+  if (/Кости|dice/i.test(name)) return { gameType: 'dice', seats, stake };
+  if (/Дуэль|duel/i.test(name)) return { gameType: 'duel', seats, stake };
+  if (/Интервенция|intervention/i.test(name)) return { gameType: 'intervention', seats, stake };
   const frac = name.match(/(\d+)\/(\d+)/);
   if (frac) seats = Math.min(6, Math.max(2, parseInt(frac[2], 10) || 6));
-  return { gameType, seats };
+  return { gameType, seats, stake };
 }
 
 /** Подтянуть ветки канала игр в Redis: если ветка похожа на стол (🪑 или «Стол»), но нет в лобби — добавляем. */
@@ -81,7 +87,7 @@ async function syncChannelThreadsToLobbies(
     const memberIds = members
       ? Array.from(members.keys()).filter((id) => !members.get(id)?.user?.bot)
       : [];
-    const { gameType, seats } = parseTableThreadName(name);
+    const { gameType, seats, stake } = parseTableThreadName(name);
     const hostId = memberIds[0] ?? thread.ownerId ?? '';
     const lobby: LobbyTable = {
       serverId,
@@ -93,6 +99,7 @@ async function syncChannelThreadsToLobbies(
       memberIds,
       phase: 'waiting',
       createdAt: thread.createdTimestamp ?? Date.now(),
+      stake: (gameType === 'blind' || gameType === 'dicepoker') && stake != null ? stake : undefined,
     };
     await saveLobby(lobby);
   };
@@ -120,11 +127,14 @@ export interface LobbyTable {
   threadId: string;
   channelId: string;
   hostId: string;
-  gameType: 'dice' | 'blind' | 'duel' | 'intervention';
+  gameType: 'dice' | 'dicepoker' | 'blind' | 'duel' | 'intervention';
   seats: number;
   memberIds: string[];
   phase: 'waiting' | 'playing';
   createdAt: number;
+  lobbyEmbedMessageId?: string;
+  /** Для слепой ставки: банк стола (задаётся при создании) */
+  stake?: number;
 }
 
 function lobbyKey(serverId: string, threadId: string) {
@@ -189,12 +199,16 @@ export async function getLobbies(serverId: string): Promise<LobbyTable[]> {
 
 function threadName(lobby: LobbyTable, memberNames: string[]): string {
   const game = GAME_LABELS[lobby.gameType] ?? lobby.gameType;
+  if (lobby.phase === 'playing') {
+    return `🪑 Игра начата — ${game}`.slice(0, 100);
+  }
   const n = lobby.memberIds.length;
   const s = lobby.seats;
+  const stakePart = (lobby.gameType === 'blind' || lobby.gameType === 'dicepoker') && lobby.stake != null ? ` — ${lobby.stake}` : '';
   const who = memberNames.slice(0, 4).join(', ');
   const suffix = memberNames.length > 4 ? '…' : '';
   const part = who ? ` — ${who}${suffix}` : '';
-  const name = `🪑 ${game} — ${n}/${s}${part}`;
+  const name = `🪑 ${game}${stakePart} — ${n}/${s}${part}`;
   return name.slice(0, 100);
 }
 
@@ -277,9 +291,10 @@ export async function updateActiveLobbiesEmbed(client: import('discord.js').Clie
       ? ['*Нет активных столов. Создайте стол кнопкой выше.*']
       : afterCleanup.map((L) => {
           const game = GAME_LABELS[L.gameType] ?? L.gameType;
+          const stakePart = (L.gameType === 'blind' || L.gameType === 'dicepoker') && L.stake != null ? ` — банк ${L.stake}` : '';
           const who = L.memberIds.map((id) => `<@${id}>`).join(', ');
           const status = L.phase === 'playing' ? ' (игра идёт)' : '';
-          return `• <#${L.threadId}> — **${game}** ${L.memberIds.length}/${L.seats} — ${who}${status}`;
+          return `• <#${L.threadId}> — **${game}**${stakePart} ${L.memberIds.length}/${L.seats} — ${who}${status}`;
         });
 
     const embed = new EmbedBuilder()
@@ -287,11 +302,15 @@ export async function updateActiveLobbiesEmbed(client: import('discord.js').Clie
       .setDescription(lines.join('\n'))
       .setColor(UI_CONFIG.COLORS.PRIMARY);
 
-    const options = afterCleanup.slice(0, 25).map((L) => ({
-      label: `${GAME_LABELS[L.gameType]} (${L.memberIds.length}/${L.seats})`,
-      value: L.threadId,
-      description: L.memberIds.map((id) => guild.members.cache.get(id)?.user?.username ?? id).join(', ').slice(0, 100),
-    }));
+    const options = afterCleanup.slice(0, 25).map((L) => {
+      const base = `${GAME_LABELS[L.gameType]} (${L.memberIds.length}/${L.seats})`;
+      const label = (L.gameType === 'blind' || L.gameType === 'dicepoker') && L.stake != null ? `${base} — банк ${L.stake}` : base;
+      return {
+        label: label.slice(0, 100),
+        value: L.threadId,
+        description: L.memberIds.map((id) => guild.members.cache.get(id)?.user?.username ?? id).join(', ').slice(0, 100),
+      };
+    });
 
     const components: ActionRowBuilder<StringSelectMenuBuilder | ButtonBuilder>[] = [];
     if (options.length > 0) {
@@ -366,17 +385,21 @@ async function addAdminsToThread(guild: import('discord.js').Guild, thread: Thre
   } catch (_) {}
 }
 
-/** Создать стол: ветка + запись лобби. Вызывается после выбора игры и мест (2–6). */
+/** Создать стол: ветка + запись лобби. Вызывается после выбора игры и мест (2–6). Для blind — stake задаётся при создании. */
 export async function createTable(
   channel: TextChannel,
   hostId: string,
   hostUsername: string,
   gameType: LobbyTable['gameType'],
   seats: number,
+  stake?: number,
 ): Promise<{ lobby: LobbyTable; thread: ThreadChannel } | null> {
   const serverId = channel.guild.id;
+  const namePart = (gameType === 'blind' || gameType === 'dicepoker') && stake != null
+    ? `🪑 ${GAME_LABELS[gameType]} — ${stake} — 1/${seats} — ${hostUsername}`
+    : `🪑 ${GAME_LABELS[gameType]} — 1/${seats} — ${hostUsername}`;
   const thread = await channel.threads.create({
-    name: `🪑 ${GAME_LABELS[gameType]} — 1/${seats} — ${hostUsername}`.slice(0, 100),
+    name: namePart.slice(0, 100),
     type: ChannelType.PrivateThread,
     reason: 'Игровой стол',
   }).catch(() => null);
@@ -396,24 +419,55 @@ export async function createTable(
     memberIds: [hostId],
     phase: 'waiting',
     createdAt: Date.now(),
+    stake: (gameType === 'blind' || gameType === 'dicepoker') && stake != null ? stake : undefined,
   };
   await saveLobby(lobby);
   await setLobbyLastMessage(serverId, thread.id);
 
   const gameLabel = GAME_LABELS[gameType];
+  const stakeLine = (gameType === 'blind' || gameType === 'dicepoker') && lobby.stake != null
+    ? gameType === 'dicepoker'
+      ? `**Банк стола:** ${lobby.stake} септимов (макс. ставка = банк стола). Создатель жмёт **Играть** — игра начинается.\n`
+      : `**Банк стола:** ${lobby.stake} септимов (лимит ставки ×2 = ${lobby.stake * 2}). Создатель жмёт **Играть** — игра начинается.\n`
+    : `**Банк стола** — создатель жмёт **Играть**, вводит взнос. Игроки вносят в стол — ставки идут из фишек.\n`;
   const embed = new EmbedBuilder()
     .setTitle(`${UI_CONFIG.EMOJI.TABLE} Стол: ${gameLabel}`)
     .setDescription(
       `**Игра:** ${gameLabel}\n**Мест:** ${lobby.memberIds.length}/${seats}\n**Игроки:** <@${hostId}>\n\n` +
-        `Игру запускает **хозяин** (кто создал стол). Для старта нужно минимум 2 игрока. Пустые столы удаляются.`,
+        stakeLine +
+        `Минимум 2 игрока. Пустые столы удаляются.`,
     )
     .setColor(UI_CONFIG.COLORS.PRIMARY);
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(`gamesChannel:startTable:${thread.id}`).setLabel('Старт игры').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`gamesChannel:startTable:${thread.id}`).setLabel('Играть').setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId(`gamesChannel:leaveTable:${thread.id}`).setLabel('Покинуть стол').setStyle(ButtonStyle.Danger),
   );
-  await thread.send({ embeds: [embed], components: [row] }).catch(() => {});
+  const msg = await thread.send({ embeds: [embed], components: [row] }).catch(() => null);
+  if (msg) {
+    lobby.lobbyEmbedMessageId = msg.id;
+    await saveLobby(lobby);
+  }
 
   return { lobby, thread };
+}
+
+/** Обновить эмбед стола при старте игры: «Игра начата» — всё в ветке, команды не нужны. */
+export async function updateLobbyEmbedWhenStarted(
+  thread: ThreadChannel,
+  lobby: LobbyTable,
+): Promise<void> {
+  const msgId = lobby.lobbyEmbedMessageId;
+  if (!msgId) return;
+  const msg = await thread.messages.fetch(msgId).catch(() => null);
+  if (!msg) return;
+  const gameLabel = GAME_LABELS[lobby.gameType] ?? lobby.gameType;
+  const embed = new EmbedBuilder()
+    .setTitle(`${UI_CONFIG.EMOJI.SUCCESS} Игра начата — ${gameLabel}`)
+    .setDescription('Всё в этой ветке. Нажимайте кнопки в сообщениях выше.')
+    .setColor(UI_CONFIG.COLORS.SUCCESS);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`gamesChannel:leaveTable:${thread.id}`).setLabel('Покинуть стол').setStyle(ButtonStyle.Danger),
+  );
+  await msg.edit({ embeds: [embed], components: [row] }).catch(() => {});
 }

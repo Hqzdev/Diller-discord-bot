@@ -37,7 +37,7 @@ export async function handleDiceStakeModal(interaction: ModalSubmitInteraction) 
 
   const myProfile = await getOrCreateProfile(interaction.guild.id, interaction.user.id);
   const oppProfile = await getOrCreateProfile(interaction.guild.id, opponentId);
-  if (myProfile.balance < stake) {
+  if (myProfile.balance < BigInt(stake)) {
     return interaction.reply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Баланс: ${myProfile.balance}.`,
       flags: MessageFlags.Ephemeral,

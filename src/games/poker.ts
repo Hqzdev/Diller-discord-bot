@@ -76,7 +76,7 @@ async function runPokerGame(
       flags: MessageFlags.Ephemeral,
     });
   }
-  if (profile.balance < betAmount) {
+  if (profile.balance < BigInt(betAmount)) {
     return interaction.reply({
       content: `${UI_CONFIG.EMOJI.ERROR} Недостаточно средств. Баланс: ${profile.balance}.`,
       flags: MessageFlags.Ephemeral,
